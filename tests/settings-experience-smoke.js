@@ -9,6 +9,7 @@ fs.mkdirSync(output, { recursive: true });
 app.disableHardwareAcceleration();
 app.setPath('userData', fs.mkdtempSync(path.join(output, 'settings-experience-profile-')));
 if (!process.argv.includes('--hidden')) process.argv.push('--hidden');
+if (process.argv.includes('--isolated-test')) process.argv.push('--test-overlay-renderer');
 const report = { passed: false, checks: [], screenshots: [], externalLinks: [], forbiddenCalls: [], errors: [], preferenceWrites: [], sportsPreferences: [], coverage: { realRenderer: true, realPreload: true, isolatedProfile: true, liveProviders: false, microphone: false, sportsService: false } };
 const forbidden = new Set(['provider-generate', 'provider-generate-stream', 'nvidia-tts-config', 'nvidia-tts-synthesize', 'open-app', 'arrange-app', 'close-app', 'play-spotify', 'reload-spotify', 'media-control', 'desktop-capture', 'desktop-run', 'desktop-undo', 'execute-command', 'terminal-session-create', 'terminal-session-execute', 'fetch-news-bundle', 'check-release', 'update-download', 'update-install', 'set-open-at-login']);
 let fixtureConnection = false, pendingConnection = null;
@@ -84,6 +85,34 @@ async function resizeSettings(width, height) {
   });
   (report.viewportSettles ||= []).push(settled);
 }
+const contrast = selectors => evaluate(selectors => {
+  const color = value => {
+    const numbers = value.match(/[\d.]+/g)?.map(Number);
+    if (!/^rgba?\(/.test(value) || !numbers || numbers.length < 3) throw new Error('Unexpected computed color: ' + value);
+    return [...numbers.slice(0, 3), numbers[3] ?? 1];
+  };
+  const over = (foreground, background) => foreground.slice(0, 3).map((value, index) => value * foreground[3] + background[index] * (1 - foreground[3]));
+  const luminance = rgb => rgb.map(value => { value /= 255; return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4; }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
+  return selectors.map(selector => {
+    const node = document.querySelector(selector);
+    if (!node || !node.getClientRects().length) throw new Error('Missing visible contrast fixture: ' + selector);
+    const ancestry = []; for (let item = node; item; item = item.parentElement) ancestry.unshift(item);
+    let backgrounds = [[0, 0, 0]];
+    for (const item of ancestry) {
+      const style = getComputedStyle(item);
+      backgrounds = backgrounds.map(background => over(color(style.backgroundColor), background));
+      if (style.backgroundImage !== 'none') {
+        const stops = [...style.backgroundImage.matchAll(/rgba?\([^)]*\)/g)].map(match => color(match[0]));
+        if (!style.backgroundImage.startsWith('linear-gradient(') || stops.length !== 2) throw new Error('Unhandled background in contrast fixture: ' + style.backgroundImage);
+        const samples = Array.from({ length: 21 }, (_, index) => stops[0].map((value, channel) => value + (stops[1][channel] - value) * index / 20));
+        backgrounds = backgrounds.flatMap(background => samples.map(stop => over(stop, background)));
+      }
+    }
+    const foreground = color(getComputedStyle(node).color);
+    const ratios = backgrounds.map(background => { const a = luminance(over(foreground, background)), b = luminance(background); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); });
+    return { selector, color: getComputedStyle(node).color, minimum: Math.min(...ratios) };
+  });
+}, selectors);
 async function click(selector) {
   await evaluate(selector => {
     const node = document.querySelector(selector);
@@ -137,6 +166,28 @@ app.whenReady().then(async () => {
       window.addEventListener('unhandledrejection', event => settingsSmokeErrors.push(String(event.reason?.message || event.reason)));
     });
     main.unmaximize(); main.setMinimumSize(360, 480); main.setContentSize(1100, 800); main.webContents.setZoomFactor(1);
+    await check('Local setup stays readable and reachable on short and narrow windows', async () => {
+      const samples = await contrast(['#startLocalBtn', '.setup-hint']);
+      for (const sample of samples) assert.ok(sample.minimum >= 4.5, JSON.stringify(sample));
+      for (const [width, height] of [[400, 550], [960, 560]]) {
+        main.setContentSize(width, height);
+        await waitFor(() => evaluate((w, h) => Math.abs(innerWidth - w) <= 2 && Math.abs(innerHeight - h) <= 2,
+          width, height), 'Setup viewport did not settle');
+        const reachable = await evaluate(() => {
+          const root = document.getElementById('setupScreen');
+          if (root.scrollHeight > root.clientHeight && !['auto', 'scroll'].includes(getComputedStyle(root).overflowY)) return false;
+          return ['apiKeyInput', 'startLocalBtn', 'setupPrivacyBtn'].every(id => {
+            const el = document.getElementById(id);
+            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            const box = el.getBoundingClientRect();
+            return box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth &&
+              el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+          });
+        });
+        assert.ok(reachable, 'Setup controls clipped at ' + width + 'x' + height);
+      }
+      main.setContentSize(1100, 800);
+    });
     await check('Privacy is readable before setup and returning preserves the unsubmitted setup draft', async () => {
       await evaluate(() => { document.getElementById('apiKeyInput').value = 'fixture-unsubmitted-draft'; });
       await click('#setupPrivacyBtn');
@@ -347,34 +398,6 @@ app.whenReady().then(async () => {
       });
       await saved();
       report.smallTextContrast = [];
-      const contrast = selectors => evaluate(selectors => {
-        const color = value => {
-          const numbers = value.match(/[\d.]+/g)?.map(Number);
-          if (!/^rgba?\(/.test(value) || !numbers || numbers.length < 3) throw new Error('Unexpected computed color: ' + value);
-          return [...numbers.slice(0, 3), numbers[3] ?? 1];
-        };
-        const over = (foreground, background) => foreground.slice(0, 3).map((value, index) => value * foreground[3] + background[index] * (1 - foreground[3]));
-        const luminance = rgb => rgb.map(value => { value /= 255; return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4; }).reduce((sum, value, index) => sum + value * [.2126, .7152, .0722][index], 0);
-        return selectors.map(selector => {
-          const node = document.querySelector(selector);
-          if (!node || !node.getClientRects().length) throw new Error('Missing visible contrast fixture: ' + selector);
-          const ancestry = []; for (let item = node; item; item = item.parentElement) ancestry.unshift(item);
-          let backgrounds = [[0, 0, 0]];
-          for (const item of ancestry) {
-            const style = getComputedStyle(item);
-            backgrounds = backgrounds.map(background => over(color(style.backgroundColor), background));
-            if (style.backgroundImage !== 'none') {
-              const stops = [...style.backgroundImage.matchAll(/rgba?\([^)]*\)/g)].map(match => color(match[0]));
-              if (!style.backgroundImage.startsWith('linear-gradient(') || stops.length !== 2) throw new Error('Unhandled background in contrast fixture: ' + style.backgroundImage);
-              const samples = Array.from({ length: 21 }, (_, index) => stops[0].map((value, channel) => value + (stops[1][channel] - value) * index / 20));
-              backgrounds = backgrounds.flatMap(background => samples.map(stop => over(stop, background)));
-            }
-          }
-          const foreground = color(getComputedStyle(node).color);
-          const ratios = backgrounds.map(background => { const a = luminance(over(foreground, background)), b = luminance(background); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); });
-          return { selector, color: getComputedStyle(node).color, minimum: Math.min(...ratios) };
-        });
-      }, selectors);
       for (const appearanceContrast of ['standard', 'strong']) {
         for (const accent of ['violet', 'blue', 'mint', 'rose', 'amber']) {
           // The original Violet + Standard appearance remains deliberately unchanged.
@@ -398,6 +421,7 @@ app.whenReady().then(async () => {
       const overlay = BrowserWindow.getAllWindows().find(win => /[\\/]status-indicator\.html$/.test(win.webContents.getURL()));
       assert.ok(overlay, 'Production status-light renderer must exist');
       await waitFor(() => !overlay.webContents.isLoading(), 'Status-light renderer did not finish loading');
+      if (process.argv.includes('--isolated-test')) assert.equal(overlay.isVisible(), false);
       const overlayReduced = () => overlay.webContents.executeJavaScript("document.body.classList.contains('reduced-motion')");
       main.webContents.debugger.attach('1.3');
       await main.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
@@ -414,6 +438,7 @@ app.whenReady().then(async () => {
       await waitFor(overlayReduced, 'Windows reduced motion did not reach the separate status-light renderer');
       await select('#appearanceMotionSelect', 'reduced'); await saved();
       main.webContents.debugger.detach();
+      if (process.argv.includes('--isolated-test')) assert.equal(overlay.isVisible(), false);
     });
 
     await check('Response preferences persist and no manual conversation reset is exposed', async () => {

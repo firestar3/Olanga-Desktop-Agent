@@ -6,6 +6,66 @@
   const menu = document.getElementById('quickMenu');
   const actionList = document.getElementById('quickActions');
   const statusText = document.getElementById('statusText');
+  const bubble = document.getElementById('quietReply');
+  const compose = document.getElementById('replyCompose');
+  const form = document.getElementById('replyForm');
+  const input = document.getElementById('replyInput');
+  const send = form.querySelector('button');
+  const message = document.getElementById('replyText');
+  const review = document.getElementById('replyReview');
+  const stop = document.getElementById('replyStop');
+  let reply = null;
+  let continueTyping = false;
+  function refreshSend() { send.disabled = !reply || reply.pending || !input.value.trim(); }
+  function showReply(snapshot) {
+    const box = snapshot.geometry?.reply;
+    const next = snapshot.visible && box && snapshot.reply;
+    compose.hidden = !snapshot.quietEnabled;
+    bubble.hidden = !next;
+    if (!next) {
+      if (!snapshot.hasQuietReply) { input.value = ''; continueTyping = false; }
+      message.textContent = '';
+      reply = null;
+      return;
+    }
+    Object.assign(bubble.style, { left: box.x + 'px', top: box.y + 'px', width: box.width + 'px', height: box.height + 'px' });
+    if (next.id === reply?.id && next.text === reply.text && next.stopping === reply.stopping) return;
+    const typing = document.activeElement === input;
+    reply = next;
+    message.textContent = reply.text;
+    message.scrollTop = 0;
+    form.hidden = !!(reply.review || reply.pending);
+    stop.hidden = !reply.pending;
+    stop.disabled = !!reply.stopping;
+    review.hidden = !reply.review;
+    input.readOnly = !!reply.pending;
+    if (reply.pending) {
+      if (typing) continueTyping = true;
+      input.value = '';
+    }
+    refreshSend();
+    // Incoming replies never activate this window. Only a deliberate keyboard
+    // or mouse action in the corner can put the caret here.
+    if ((reply.compose || typing || continueTyping) && !reply.review && !reply.pending && document.hasFocus()) input.focus({ preventScroll: true });
+    if (!reply.pending) continueTyping = false;
+  }
+  compose.addEventListener('click', () => api?.compose());
+  input.addEventListener('input', refreshSend);
+  input.addEventListener('keydown', event => { if (event.isComposing) event.stopPropagation(); });
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (reply && !send.disabled && !reply.review && !reply.pending) api?.sendReply(reply.id, input.value.trim());
+  });
+  stop.addEventListener('click', () => {
+    if (reply?.pending && !reply.stopping && !stop.disabled) {
+      stop.disabled = true;
+      api?.stopReply?.(reply.id);
+    }
+  });
+  const openReply = () => { if (reply) api?.openReply(reply.id); };
+  review.addEventListener('click', openReply);
+  document.getElementById('replyOpen').addEventListener('click', openReply);
+  document.getElementById('replyDismiss').addEventListener('click', () => { if (reply) api?.dismissReply(reply.id); });
   const sportsCard = document.getElementById('sportsCard');
   const sportsContent = document.getElementById('sportsContent');
   const sportsRefresh = document.getElementById('refreshSports');
@@ -219,6 +279,7 @@
     menu.hidden = !open;
     statusText.textContent = statusLabels[state];
     setGeometry(snapshot.geometry);
+    showReply(snapshot);
     showSports(snapshot);
     showTimers(snapshot);
     if (focusedCard === 'sports' && sportsCard.hidden && !timerCard.hidden) {
@@ -339,14 +400,18 @@
     if (event.key === 'Escape' && (sportsGesture.active() || timerGesture.active())) {
       event.preventDefault(); event.stopPropagation(); sportsGesture.cancel(); timerGesture.cancel(); return;
     }
-    if (event.key === 'Escape') { event.preventDefault(); api?.closeMenu(); return; }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (reply) api?.dismissReply(reply.id); else api?.closeMenu();
+      return;
+    }
     if (menu.hidden) return;
     if (/^[1-5]$/.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && !event.repeat && !event.isComposing) {
       event.preventDefault();
       actionList.querySelectorAll('button')[Number(event.key) - 1]?.click();
       return;
     }
-    const buttons = [...menu.querySelectorAll('button')];
+    const buttons = [...menu.querySelectorAll('button')].filter(btn => !btn.hidden);
     const index = buttons.indexOf(document.activeElement);
     let next;
     if (event.key === 'ArrowDown') next = (index + 1) % buttons.length;

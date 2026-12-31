@@ -9,7 +9,7 @@
   const rawCount = raw => { try { return JSON.parse(raw || '[]').length; } catch (_) { return 0; } };
   const timerPortable = (raw, at = Date.now()) => {
     const saved = JSON.parse(raw || '[]'); if (!Array.isArray(saved)) throw new Error('The saved timer record is unreadable.');
-    return saved.map(item => ({ label: item.label, kind: item.kind || 'timer', remainingMs: item.paused ? item.remainingMs : Math.max(0, Math.round(item.endTime - at)) }));
+    return saved.map(item => ({ label: item.label, kind: item.kind || 'timer', ...(item.nextTimer ? { nextTimer: item.nextTimer } : {}), remainingMs: item.paused ? item.remainingMs : Math.max(0, Math.round(item.endTime - at)) }));
   };
   const schedulePortable = raw => {
     const saved = JSON.parse(raw || '{"version":1,"items":[],"deliveries":[]}'); if (saved?.version !== 1 || !Array.isArray(saved.items)) throw new Error('The saved schedule record is unreadable.');

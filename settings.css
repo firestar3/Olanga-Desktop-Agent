@@ -123,6 +123,8 @@ button.setup-link { border: 0; padding: 0; background: transparent; font: inheri
 
 /* Let fields shrink with their card while keeping the familiar input surface. */
 #settingsScreen .voice-settings-grid { gap: 16px 20px; }
+#quickSpeechSetting { grid-column: 1 / -1; }
+#settingsScreen #quickSpeechSetting .rotation-toggle-row { margin-top: 0; padding-top: 0; }
 #settingsScreen .voice-settings-grid + .voice-settings-grid { margin-top: 18px; }
 #settingsScreen .voice-settings-row, #settingsScreen .voice-range-row { min-width: 0; }
 #settingsScreen .voice-range-row input[type="range"] { min-width: 0; width: 100%; }

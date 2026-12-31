@@ -66,6 +66,15 @@
     }
     return {
       snapshot: () => ({ ...copy(state), error: loadError }),
+      // The delivery clock only needs a timestamp. Do not serialize the
+      // notification history or hand mutable schedule records to the renderer.
+      nextDeadline() {
+        let next = null;
+        for (const item of state.items) {
+          if (item.enabled && item.nextAt !== null && (next === null || item.nextAt < next)) next = item.nextAt;
+        }
+        return next;
+      },
       add(input) {
         const item = validate(input), clock = now();
         if (item.repeat === 'once' && item.onceAt <= clock) throw new Error('Choose a future date and time.');
@@ -93,17 +102,22 @@
       takeDue() {
         const clock = now(); if (!Number.isSafeInteger(clock) || clock <= 0) throw new Error('The system clock is invalid.');
         if (loadError) throw new Error(loadError);
-        const next = copy(state), due = []; let changed = false;
+        // Resolve the local zone once per check, then clone only when a
+        // delivery or a zone change requires a persisted transaction.
+        let currentZone;
+        const changedZone = item => item.repeat !== 'once' && item.zone !== (currentZone ??= zone());
+        if (!state.items.some(item => item.enabled && (changedZone(item) || (item.nextAt !== null && item.nextAt <= clock)))) return [];
+        const next = copy(state), due = [];
         for (const item of next.items) {
           if (!item.enabled) continue;
-          if (item.repeat !== 'once' && item.zone !== zone()) { item.zone = zone(); item.nextAt = nextOccurrence(item, clock); changed = true; continue; }
+          if (changedZone(item)) { item.zone = currentZone; item.nextAt = nextOccurrence(item, clock); continue; }
           if (item.nextAt === null || item.nextAt > clock) continue;
           const scheduledAt = item.nextAt;
           item.lastDeliveredAt = clock; item.nextAt = nextOccurrence(item, clock); if (item.repeat === 'once') item.enabled = false;
           const delivery = { id: `${item.id}:${scheduledAt}`, scheduleId: item.id, title: item.title, message: '', scheduledAt, deliveredAt: clock, missed: clock - scheduledAt > 60000, status: 'pending' };
-          next.deliveries.push(delivery); due.push({ ...copy(item), deliveryId: delivery.id, scheduledAt, missed: delivery.missed }); changed = true;
+          next.deliveries.push(delivery); due.push({ ...copy(item), deliveryId: delivery.id, scheduledAt, missed: delivery.missed });
         }
-        if (changed) { next.deliveries = next.deliveries.slice(-60); commit(next); }
+        next.deliveries = next.deliveries.slice(-60); commit(next);
         return due;
       },
       stillEnabled(scheduleId, deliveryId) { const item = state.items.find(item => item.id === scheduleId); return !!item && state.deliveries.some(delivery => delivery.id === deliveryId && delivery.status === 'pending') && (item.enabled || item.repeat === 'once'); },

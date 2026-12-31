@@ -14,6 +14,24 @@ function fixture(initial = date(29)) {
 const daily = { kind: 'reminder', title: 'Coursework', repeat: 'daily', time: '09:00' };
 const briefing = { ...daily, kind: 'briefing', title: 'Briefing' };
 
+test('idle deadline checks resolve the zone once for forty schedules and never rewrite history', () => {
+  const f = fixture(); let zones = 0, writes = 0;
+  const store = schedules.createStore({
+    getItem: f.storage.getItem,
+    setItem(key, value) { writes++; f.storage.setItem(key, value); }
+  }, { ...f.options, zone() { zones++; return f.options.zone(); } });
+  assert.equal(store.nextDeadline(), null);
+  for (let i = 0; i < schedules.LIMIT; i++) store.add({ ...daily, title: 'Item ' + i });
+  zones = 0; writes = 0;
+  assert.equal(store.nextDeadline(), date(29, 9));
+  assert.equal(zones, 0);
+  assert.deepEqual(store.takeDue(), []);
+  assert.equal(zones, 1); assert.equal(writes, 0);
+  f.setZone('other-zone'); assert.deepEqual(store.takeDue(), []);
+  assert.equal(zones, 2); assert.equal(writes, 1);
+  assert.equal(store.snapshot().items.every(item => item.zone === 'other-zone'), true);
+});
+
 test('new schedules are explicit, bounded and local by default', () => {
   const { store } = fixture(); assert.equal(store.snapshot().items.length, 0);
   const saved = store.add(briefing); assert.equal(saved.online, false); assert.equal(saved.nextAt, date(29, 9));

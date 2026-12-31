@@ -5,25 +5,264 @@
   window.OlangaActivity = store;
   store.subscribeMemory(detail => window.dispatchEvent(new CustomEvent('olanga:memories-changed', { detail })));
   let dialogSequence = 0;
-  window.reviewOfflineTranscript = (transcript, signal) => new Promise(resolve => {
+  // A review shares the Thinking state with a reply. Track changes at
+  // the editor so the microphone never needs to read the DOM.
+  let editedReview = null;
+  window.hasTranscriptEdits = () => editedReview !== null;
+  window.reviewOfflineTranscript = (transcript, signal, evidence = null) => new Promise(resolve => {
     const review = document.createElement('dialog'); review.className = 'workspace-dialog';
     const title = document.createElement('h2'); title.textContent = 'Review what Olanga heard'; title.id = `workspaceOfflineTitle-${++dialogSequence}`;
     review.setAttribute('aria-labelledby', title.id);
-    const hint = document.createElement('p'); hint.className = 'workspace-help'; hint.textContent = 'On-device recognition may miss words. Correct the transcript before sending. Nothing has run yet.';
+    const hint = document.createElement('p'); hint.className = 'workspace-help'; hint.textContent = 'Edit the text if needed. Nothing runs until you send the request.';
+    hint.id = `workspaceOfflineHint-${dialogSequence}`;
+    review.setAttribute('aria-describedby', hint.id);
     const input = document.createElement('textarea'); input.value = transcript; input.rows = 4; input.maxLength = 1000; input.setAttribute('aria-label', 'Recognized request');
     const controls = document.createElement('div'); controls.className = 'workspace-actions';
-    let settled = false;
-    const finish = value => { if (settled) return; settled = true; signal?.removeEventListener('abort', abort); review.close(); review.remove(); resolve(value); };
+    const original = input.value;
+    let settled = false, composing = false;
+    function updateEdits() {
+      if (settled) return;
+      if (composing || input.value !== original) {
+        if (editedReview === review) return;
+        editedReview = review;
+        window.OlangaAudioInput?.discardReviewAudio?.();
+      } else if (editedReview === review) editedReview = null;
+    }
+    input.addEventListener('compositionstart', () => { composing = true; updateEdits(); });
+    input.addEventListener('compositionend', () => { composing = false; updateEdits(); });
+    input.addEventListener('input', updateEdits);
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      if (editedReview === review) editedReview = null;
+      signal?.removeEventListener('abort', abort);
+      review.close();
+      review.remove();
+      resolve(value);
+    };
     const abort = () => finish(null);
+    review.addEventListener('close', abort, { once: true });
     const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel'; cancel.onclick = () => finish(null);
-    const send = document.createElement('button'); send.type = 'button'; send.textContent = 'Send request'; send.onclick = () => { if (input.value.trim()) finish(input.value.trim()); else input.focus(); };
-    controls.append(cancel, send); review.append(title, hint, input, controls); document.body.append(review);
+    const send = document.createElement('button');
+    send.type = 'button';
+    send.className = 'workspace-primary';
+    send.textContent = 'Send request';
+    send.onclick = () => { if (input.value.trim()) finish(input.value.trim()); else input.focus(); };
+    const updateSend = () => { send.disabled = !input.value.trim(); };
+    input.addEventListener('input', updateSend);
+    updateSend();
+    review.append(title, hint, input);
+    const mode = store.speechInput();
+    if (mode === 'offline-general') {
+      title.textContent = 'Review dictation';
+      hint.textContent = 'Check names, numbers and punctuation. Edit here, then copy the text or send it to Olanga.';
+      input.rows = Math.min(8, Math.max(4, Math.ceil(transcript.length / 60)));
+    }
+    const choices = mode === 'offline-general' ? [OlangaIntents.suggestDictationCorrection(transcript, store.options(), evidence)].filter(Boolean)
+      : mode === 'offline' ? OlangaIntents.suggestCommandCorrections(transcript, store.options()) : [];
+    const updateTools = mode === 'offline-general' ? addDictationTools(review, input, hint, evidence, choices.length > 0, updateEdits) : null;
+    if (choices.length) {
+      const edits = choices.map(suggestion => {
+        const edit = button(`Use “${suggestion}”`, () => {
+          if (settled || !edit.isConnected || (input.value !== transcript && !choices.includes(input.value))) return;
+          input.value = input.value === suggestion ? transcript : suggestion;
+          updateEdits();
+          updateTools?.();
+          edits.forEach((item, index) => {
+            item.textContent = input.value === choices[index] ? 'Restore original wording' : `Use “${choices[index]}”`;
+          });
+          input.focus();
+        });
+        edit.className = 'dictation-correction';
+        return edit;
+      });
+      input.addEventListener('input', () => edits.forEach(edit => edit.remove()), { once: true });
+      review.append(...edits);
+    }
+    controls.append(cancel, send); review.append(controls); document.body.append(review);
     review.addEventListener('cancel', event => { event.preventDefault(); finish(null); });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) { finish(null); return; }
     review.showModal(); input.focus();
   });
-  const labels = { OPEN_APP: 'Open app', ARRANGE_APP: 'Arrange app', SET_TIMER: 'Start timer', CANCEL_TIMER: 'Cancel timer', CLEAR_ALL_TIMERS: 'Clear timers', TIMER_STATUS: 'Check timers', ADD_TASK: 'Add task', REMOVE_TASK: 'Remove task', COMPLETE_TASK: 'Complete task', UNCOMPLETE_TASK: 'Reopen task', SET_TASK_DUE: 'Change due date', CLEAR_ALL_TASKS: 'Clear checklist', TASK_STATUS: 'Check tasks', VOLUME_SET: 'Set volume', VOLUME_STATUS: 'Check volume', VOLUME_MUTE_ON: 'Mute audio', VOLUME_MUTE_OFF: 'Unmute audio', VOLUME_MUTE: 'Toggle mute',
+
+  // Dictation edits stay in this dialog. Only Send request returns its
+  // value to the assistant. Copy is an explicit, local clipboard action.
+  function addDictationTools(review, input, hint, evidence, hasCorrection, updateEdits) {
+    const original = input.value;
+    const tools = document.createElement('div');
+    tools.className = 'dictation-tools';
+    let ranges = OlangaDictation.uncertainRanges(original, evidence);
+    let source = original, selection, composition, check, format, next = 0, copying = false;
+    const checkLabel = () => 'Check “' + ranges[next].word + '”';
+    if (ranges.length) {
+      check = button(checkLabel(), () => {
+        if (!check?.isConnected || check.disabled || input.value !== source) return;
+        const { start, end } = ranges[next];
+        input.focus();
+        input.setSelectionRange(start, end);
+        next = (next + 1) % ranges.length;
+        check.textContent = checkLabel();
+      });
+      check.title = 'Select a word Olanga is less sure about';
+      tools.append(check);
+    }
+    // Formatting a piece of prose must never create a local command.
+    function editable(text, proposal) {
+      if (!proposal) return false;
+      const options = store.options();
+      return !OlangaIntents.parse(text, options) && !OlangaIntents.parse(proposal, options) &&
+        !OlangaIntents.actionRestriction(text) && !OlangaIntents.actionRestriction(proposal);
+    }
+    let commas = !hasCorrection && OlangaDictation.previewCommas(original, evidence);
+    let formatted = !hasCorrection && (commas || OlangaDictation.format(original, evidence));
+    const formatLabel = () => commas && source === original ? 'Preview commas' : 'Format text';
+    function offerFormat() {
+      const allowed = editable(source, formatted);
+      if (format) {
+        format.hidden = !allowed;
+        format.textContent = formatLabel();
+        return;
+      }
+      if (!allowed) return;
+      const action = button(formatLabel(), () => {
+        if (!action.isConnected || action.disabled || action.hidden || (input.value !== source && input.value !== formatted)) return;
+        input.value = input.value === source ? formatted : source;
+        updateEdits();
+        action.textContent = input.value === source ? formatLabel() : 'Undo formatting';
+        textChanged();
+        input.focus();
+      });
+      format = action;
+      copy.before(action);
+    }
+    const explanation = hint.textContent;
+    hint.setAttribute('aria-live', 'polite');
+    let editVersion = 0;
+    // An IME may replace the same selection many times before committing
+    // a name. Check the final edit against the original selection once.
+    input.addEventListener('compositionstart', () => {
+      editVersion++;
+      selection = null;
+      if (input.value !== source) return;
+      composition = { start: input.selectionStart, end: input.selectionEnd, type: 'insertCompositionText' };
+      if (check) check.disabled = true;
+      if (format) format.disabled = true;
+    });
+    input.addEventListener('compositionend', () => {
+      if (!composition || !review.open) return;
+      const anchor = composition;
+      composition = selection = null;
+      if (check) check.disabled = false;
+      if (format) format.disabled = false;
+      if (input.value !== source) applyEdit(anchor);
+    });
+    const copy = button('Copy text', async () => {
+      if (!copy.isConnected || copy.disabled || !input.value.trim()) return;
+      const { value, selectionStart, selectionEnd } = input;
+      const version = editVersion;
+      copying = copy.disabled = true;
+      const focused = document.activeElement;
+      try {
+        await navigator.clipboard.writeText(value);
+        if (review.open && version === editVersion && input.value === value) sync('Copied to the clipboard. Nothing was sent.');
+      } catch {
+        if (!review.open || version !== editVersion || input.value !== value) return;
+        // A delayed rejection must not turn the next keystroke at a
+        // newly selected word into a replacement of the whole transcript.
+        if (document.activeElement !== focused || input.selectionStart !== selectionStart || input.selectionEnd !== selectionEnd) {
+          sync('Copy failed. Select the text you want and press Ctrl+C.');
+          return;
+        }
+        input.focus();
+        input.select();
+        sync('Press Ctrl+C to copy the selected text.');
+      } finally {
+        copying = false;
+        copy.disabled = !input.value.trim();
+      }
+    });
+    tools.append(copy);
+    offerFormat();
+    input.addEventListener('beforeinput', event => {
+      selection = !event.isComposing && input.value === source && /^(?:insert|delete)/.test(event.inputType)
+        ? { start: input.selectionStart, end: input.selectionEnd, type: event.inputType } : null;
+    });
+    input.addEventListener('input', () => {
+      const anchor = selection;
+      selection = null;
+      if (composition) {
+        editVersion++;
+        copy.disabled = copying || !input.value.trim();
+        return;
+      }
+      applyEdit(anchor);
+    });
+    function applyEdit(anchor) {
+      const cursor = ranges[next]?.index;
+      const kept = OlangaDictation.remapWordChecks(source, input.value, ranges, anchor);
+      ranges = kept || [];
+      if (check) {
+        if (ranges.length) {
+          next = Math.max(0, ranges.findIndex(range => range.index >= cursor));
+          check.textContent = checkLabel();
+        } else {
+          check.remove();
+          check = null;
+        }
+      }
+      // No old recognition evidence or undo value survives an edit.
+      source = input.value;
+      if (kept && !hasCorrection) {
+        // A correction can resolve a literal phrase that previously
+        // blocked formatting. Recheck only the current, unformatted edit.
+        commas = null;
+        formatted = OlangaDictation.format(source);
+        offerFormat();
+      } else if (format) {
+        format.remove();
+        format = null;
+      }
+      copy.disabled = copying || !source.trim();
+      textChanged();
+    }
+    review.append(tools);
+    return textChanged;
+    function textChanged() {
+      editVersion++;
+      sync(explanation);
+    }
+    function sync(message) {
+      const preview = input.value !== source;
+      if (check) check.hidden = preview;
+      // A preview can turn several words into one number. Their original
+      // positions no longer apply, but the uncertainty still matters.
+      if (preview && ranges.length) {
+        // Keep the controls in view. In command corrections the amount,
+        // duration or browser name usually comes at the end.
+        const examples = hasCorrection ? ranges.slice(-4) : ranges.slice(0, 4);
+        const words = [];
+        let budget = 48;
+        for (const { word } of examples) {
+          if (word.length > budget) continue;
+          words.push('“' + word + '”');
+          budget -= word.length;
+        }
+        const remaining = ranges.length - words.length;
+        if (!words.length) words.push(remaining === 1 ? '1 word' : remaining + ' words');
+        else if (remaining) words.push(remaining + ' more');
+        const warning = 'Olanga was less sure about ' + new Intl.ListFormat('en').format(words) + ' in the original.';
+        message = message === explanation ? warning : message + ' ' + warning;
+        if (remaining) {
+          const undo = hasCorrection ? 'Restore original wording' : 'Undo formatting';
+          message += ' Choose “' + undo + '” to review ' + (ranges.length === 1 ? 'it.' : 'them.');
+        }
+      }
+      if (hint.textContent !== message) hint.textContent = message;
+    }
+  }
+
+  const labels = { OPEN_APP: 'Open app', OPEN_SITE: 'Open website', BROWSER_SEARCH: 'Browser search', OPEN_BOX_SCORE: 'ESPN box score', NBA_SCORE: 'NBA score', TASKS_DUE: 'Check deadlines', ARRANGE_APP: 'Arrange app', SET_TIMER: 'Start timer', TIMER_SEQUENCE: 'Start consecutive timers', CHANGE_TIMER: 'Adjust timer', CANCEL_TIMER: 'Cancel timer', CLEAR_ALL_TIMERS: 'Clear timers', TIMER_STATUS: 'Check timers', ADD_TASK: 'Add task', REMOVE_TASK: 'Remove task', COMPLETE_TASK: 'Complete task', UNCOMPLETE_TASK: 'Reopen task', SET_TASK_DUE: 'Change due date', CLEAR_ALL_TASKS: 'Clear checklist', TASK_STATUS: 'Check tasks', VOLUME_SET: 'Set volume', VOLUME_STATUS: 'Check volume', VOLUME_MUTE_ON: 'Mute audio', VOLUME_MUTE_OFF: 'Unmute audio', VOLUME_MUTE: 'Toggle mute',
     SET_REMINDER: 'Set reminder', SET_ALARM: 'Set alarm', STOP_TIMER: 'Stop alarm', REMEMBER: 'Remember', FORGET: 'Forget memory', MEMORY_STATUS: 'List memories', CLEAR_MEMORIES: 'Delete memories', DAILY_BRIEFING: 'Daily briefing', TIME_STATUS: 'Tell the time', DATE_STATUS: 'Tell the date', HELP: 'Help', DISMISS: 'Dismiss' };
   const pretty = value => String(value).replaceAll('_', ' ').replaceAll('-', ' ').toLowerCase();
   const operationLabel = value => labels[value] || pretty(value);
@@ -37,7 +276,7 @@
     <div class="workspace-actions" aria-label="Popular tools"><button type="button" id="workspaceResume">Resume my work</button><button type="button" id="workspaceProjects">Projects</button><button type="button" id="workspaceSchedules">Schedules</button><button type="button" id="workspaceUpdates">Updates</button></div>
     <p id="workspaceStatus" role="status" aria-live="polite"></p><div id="workspaceRecoveryNotice" hidden><p class="workspace-error" id="workspaceRecoveryMessage" role="alert"></p><button type="button" id="workspaceRecoveryOpen">Review storage recovery</button></div>
     <section data-workspace-page="0"><div class="workspace-heading"><h3>Recent activity</h3><button type="button" id="activityClear">Clear</button></div><p class="workspace-help">Current-session receipts show actual results. Saved history keeps only operation types and statuses, without prompts, screenshots, task names, or document text.</p><label class="workspace-check"><input type="checkbox" id="saveActivity"> Keep activity after restart</label><div id="activityList"></div><h3>Try a request</h3><p class="workspace-help">Choose an example, edit it, then send when ready. Selecting an example runs nothing.</p><div id="workspaceExamples" class="workspace-actions"></div></section>
-    <section data-workspace-page="1" hidden><h3>Routines</h3><p class="workspace-help">Save common local commands, one per line. Review every run before it starts. Interrupted runs never restart automatically.</p><form id="routineForm"><label for="routineName">Name</label><input id="routineName" maxlength="100" required placeholder="Focus time"><label for="routineLines">Commands</label><textarea id="routineLines" rows="5" required placeholder="Open Spotify&#10;Set volume to 25%&#10;Set a timer for 25 minutes called Focus"></textarea><div class="workspace-actions"><button type="submit">Save routine</button><button type="button" id="routineReset">New routine</button></div></form><div id="routineList"></div><h3>Previous runs</h3><div id="routineRuns"></div></section>
+    <section data-workspace-page="1" hidden><h3>Routines</h3><p class="workspace-help">Enter one command per line. Review the steps each time, or choose “Run when I ask” for an eligible routine. Interrupted runs stay stopped.</p><form id="routineForm"><label for="routineName">Name</label><input id="routineName" maxlength="100" required placeholder="Focus time"><label for="routineLines">Commands</label><textarea id="routineLines" rows="5" required placeholder="Open Spotify&#10;Set volume to 25%&#10;Set a timer for 25 minutes called Focus"></textarea><div class="workspace-actions"><button type="submit">Save routine</button><button type="button" id="routineReset">New routine</button></div></form><div id="routineList"></div><h3>Previous runs</h3><div id="routineRuns"></div></section>
     <section data-workspace-page="2" hidden><h3>Saved names</h3><p class="workspace-help">Choose your own names for supported apps and private Spotify playlists. Olanga remembers only what you save here.</p><label class="workspace-check"><input type="checkbox" id="memoryEnabled"> Use my saved names</label><form id="memoryForm"><label for="memoryKind">Type</label><select id="memoryKind"><option value="aliases">App alias</option><option value="playlists">Playlist preference</option></select><label for="memoryAlias">Your name</label><input id="memoryAlias" maxlength="100" required placeholder="work browser"><label for="memoryTarget">App or private playlist name</label><input id="memoryTarget" maxlength="100" required placeholder="Chrome"><button type="submit">Save name</button></form><div id="memoryList"></div><button type="button" id="memoryClear">Delete all saved names</button></section>
     <section data-workspace-page="3" hidden><div class="workspace-heading"><h3>App capabilities</h3><button type="button" id="appsRefresh">Refresh</button></div><p class="workspace-help">Check which supported apps Windows can find. Other app names can still use Windows Search, with an unverified result.</p><div id="capabilitiesList">Select Refresh to check installed apps.</div><div class="release-card"><div class="workspace-heading"><h3>Olanga updates</h3><span id="releaseVersion" class="release-version"></span></div><p class="workspace-help">Check when you want, download here, then choose when to install. Olanga never checks, downloads or installs updates automatically.</p><p id="releaseStatus" role="status" aria-live="polite">Check for a newer version of Olanga.</p><progress id="releaseProgress" class="release-progress" max="100" value="0" aria-label="Update download progress" hidden></progress><p id="releaseDetail" class="release-detail" hidden></p><p id="releaseWarning" class="release-warning" hidden></p><div class="workspace-actions release-actions"><button type="button" id="checkRelease">Check for updates</button><button type="button" id="downloadUpdate" class="workspace-primary" hidden>Download update</button><button type="button" id="cancelUpdate" hidden>Cancel download</button><button type="button" id="installUpdate" class="workspace-primary" hidden>Install & restart</button><button type="button" id="releaseNotes" hidden>Release notes</button></div></div></section>
     <section data-workspace-page="4" hidden><h3>Performance</h3><label class="workspace-check"><input type="checkbox" id="diagnosticsEnabled"> Collect local performance measurements</label><p class="workspace-help">Stores timings and success/error categories only. Nothing is uploaded. Turning this off deletes measurements.</p><div class="workspace-actions"><button type="button" id="timingsClear">Clear measurements</button><button type="button" id="timingsExport">Export measurements</button></div><div id="timingList"></div></section>
@@ -73,19 +312,105 @@
     renderedSections.set(section, signature);
     return true;
   }
-  function render() {
+  const activityList = panel.querySelector('#activityList');
+  const activityRows = new Map();
+  let visiblePage = null;
+  let cancelButton = null;
+  function dropActivityRows() {
+    activityRows.clear();
+    activityList.replaceChildren();
+    cancelButton = null;
+  }
+  function updateActivity(entry, latestId) {
+    const { id } = entry;
+    let item = activityRows.get(id);
+    if (!item) {
+      item = row(new Date(entry.at).toLocaleTimeString(), '');
+      item.firstChild.append(el('ol'));
+      item.append(button('Delete', guarded(() => store.clearActivity(id))));
+      if (!activityRows.size) activityList.replaceChildren();
+      activityRows.set(id, item);
+      activityList.prepend(item);
+    }
+    item.firstChild.querySelector('p').textContent = pretty(entry.state);
+    const steps = item.firstChild.querySelector('ol');
+    entry.steps.forEach((step, index) => {
+      const line = steps.children[index] || el('li');
+      const title = `${operationLabel(step.operation)} — ${pretty(step.state)}`;
+      if (line.firstChild?.textContent !== title || (line.querySelector('p')?.textContent || '') !== (step.details || '')) {
+        line.textContent = title;
+        if (step.details) line.append(el('p', step.details, 'workspace-help'));
+      }
+      if (!line.parentNode) steps.append(line);
+    });
+    if (latestId !== id) return;
+    if (cancelButton && (cancelButton.parentNode !== item || !['working', 'awaiting-input'].includes(entry.state))) {
+      cancelButton.remove();
+      cancelButton = null;
+    }
+    if (!cancelButton && ['working', 'awaiting-input'].includes(entry.state)) {
+      cancelButton = button('Cancel request', () => {
+        if (store.activitySummary()?.id !== id) return;
+        cancelAssistantRequest();
+        setState(State.IDLE);
+      });
+      item.insertBefore(cancelButton, item.lastChild);
+    }
+  }
+  function renderTimings() {
+    const samples = store.timingStatistics();
+    const timings = panel.querySelector('#timingList');
+    if (!samples.length) {
+      renderedSections.delete('timings');
+      timings.replaceChildren(el('p', 'No measurements collected.', 'workspace-help'));
+      return;
+    }
+    const phases = samples.map(sample => sample.phase);
+    const redraw = changedSection('timings', phases);
+    if (redraw) timings.replaceChildren();
+    samples.forEach((sample, index) => {
+      const description = `${sample.count} samples · median ${Math.round(sample.median)} ms · p95 ${Math.round(sample.p95)} ms · ${sample.failures} errors/cancellations`;
+      if (redraw) timings.append(row(pretty(sample.phase), description));
+      else {
+        const label = timings.children[index].querySelector('p');
+        if (label.textContent !== description) label.textContent = description;
+      }
+    });
+  }
+  function render(change) {
+    const timing = change?.section === 'timings';
+    const receipt = change?.section === 'activity';
+    if (timing) {
+      if (panel.open && visiblePage === '4') renderTimings();
+      return;
+    }
     const latest = store.activitySummary();
     const summary = latest ? `${latest.operation ? operationLabel(latest.operation) + ' · ' : ''}${pretty(latest.state)}` : '';
     if (peek.textContent !== summary) peek.textContent = summary;
-    peek.hidden = !latest;
-    // Activity events must not rebuild off-screen lists or steal focus from a
-    // memory/routine editor. Drop hidden rows/signatures so deleted private
-    // details cannot linger there; opening a section renders its current data.
+    if (peek.hidden !== !latest) peek.hidden = !latest;
+    // Live events can arrive many times within one turn. Leave other editors
+    // and the user's place in the history untouched until a full state change.
+    if (receipt && panel.open && visiblePage === '0') {
+      if (change.evicted) {
+        activityRows.get(change.evicted)?.remove();
+        activityRows.delete(change.evicted);
+      }
+      const entry = store.activityEntry(change.id);
+      if (entry) updateActivity(entry, latest?.id);
+      return;
+    }
+    if (receipt && (panel.open || visiblePage === null)) return;
+    if (!panel.open && visiblePage === null) return;
     const page = panel.open ? panel.querySelector('[data-workspace-page]:not([hidden])')?.dataset.workspacePage : null;
-    for (const [section, key, ids] of [['0', 'activity', ['activityList']], ['1', 'routines', ['routineList', 'routineRuns']], ['2', 'names', ['memoryList']], ['4', 'timings', ['timingList']], ['5', 'facts', ['factList']]]) {
-      if (section === page) continue;
-      renderedSections.delete(key);
-      for (const id of ids) { const list = panel.querySelector('#' + id); if (list.childNodes.length) list.replaceChildren(); }
+    // Remove hidden rows, listeners and private text on navigation or close.
+    if (page !== visiblePage) {
+      if (visiblePage === '0') dropActivityRows();
+      for (const [section, key, ids] of [['1', 'routines', ['routineList', 'routineRuns']], ['2', 'names', ['memoryList']], ['4', 'timings', ['timingList']], ['5', 'facts', ['factList']]]) {
+        if (section !== visiblePage) continue;
+        renderedSections.delete(key);
+        for (const id of ids) panel.querySelector('#' + id).replaceChildren();
+      }
+      visiblePage = page;
     }
     if (!panel.open) return;
     const state = store.snapshot();
@@ -110,24 +435,44 @@
       }
       if (!visibleFacts.length) factList.append(el('p', state.facts.length ? 'No memories match your search.' : 'Tell Olanga a clear preference or everyday detail. Say “remember that…” when you want to explicitly keep something.', 'workspace-help'));
     }
-    if (page === '0' && changedSection('activity', state.activity)) {
-      const activity = panel.querySelector('#activityList'); activity.replaceChildren();
-      for (const entry of state.activity.slice().reverse()) {
-        const item = row(new Date(entry.at).toLocaleTimeString(), pretty(entry.state));
-        const steps = el('ol'); entry.steps.forEach(step => { const line = el('li', `${operationLabel(step.operation)} — ${pretty(step.state)}`); if (step.details) line.append(el('p', step.details, 'workspace-help')); steps.append(line); }); item.firstChild.append(steps);
-        if (entry.id === state.activity.at(-1)?.id && ['working', 'awaiting-input'].includes(entry.state)) item.append(button('Cancel request', () => { cancelAssistantRequest(); setState(State.IDLE); }));
-        item.append(button('Delete', guarded(() => store.clearActivity(entry.id)))); activity.append(item);
-      }
-      if (!state.activity.length) activity.append(el('p', 'Your next request will appear here.', 'workspace-help'));
+    if (page === '0') {
+      dropActivityRows();
+      for (const entry of state.activity) updateActivity(entry, latest?.id);
+      if (!state.activity.length) activityList.append(el('p', 'Your next request will appear here.', 'workspace-help'));
     }
-    if (page === '1' && changedSection('routines', [state.routines, state.runs])) {
+    if (page === '1' && changedSection('routines', [state.routines, state.directRuns, state.memoryEnabled, state.aliases, state.playlists])) {
       const routineList = panel.querySelector('#routineList'); routineList.replaceChildren();
+      const options = store.options();
+      const allowed = new Set(state.directRuns.map(item => item.id));
       for (const routine of state.routines) {
-        const item = row(routine.name, `${routine.lines.length} command${routine.lines.length === 1 ? '' : 's'}`);
+        const direct = allowed.has(routine.id);
+        const item = row(routine.name, routine.lines.length + (routine.lines.length === 1 ? ' command' : ' commands') +
+          (direct ? ' · Runs when you ask' : ''));
         const actions = el('div', undefined, 'workspace-actions');
-        actions.append(button('Review & run', guarded(() => reviewRoutine(routine))), button('Edit', () => { editingRoutine = routine.id; panel.querySelector('#routineName').value = routine.name; panel.querySelector('#routineLines').value = routine.lines.join('\n'); panel.querySelector('#routineName').focus(); }), button('Delete', guarded(() => store.deleteRoutine(routine.id))));
+        actions.append(button('Review & run', guarded(() => reviewRoutine(routine))));
+        if (direct) {
+          actions.append(button('Always review', guarded(() => {
+            store.requireRoutineReview(routine.id);
+            message('Olanga will ask before running ' + routine.name + '.');
+          })));
+        } else if (state.routines.filter(other => other.name.toLowerCase() === routine.name.toLowerCase()).length === 1) {
+          let steps;
+          try { steps = OlangaProductivity.compileRoutine(routine.lines, OlangaIntents.parse, options); }
+          catch { /* A missing saved name is still editable. */ }
+          if (OlangaProductivity.directRunEligible(steps)) {
+            actions.append(button('Run when I ask…', guarded(() => offerDirectRun(routine, steps))));
+          }
+        }
+        actions.append(button('Edit', () => {
+          editingRoutine = routine.id;
+          panel.querySelector('#routineName').value = routine.name;
+          panel.querySelector('#routineLines').value = routine.lines.join('\n');
+          panel.querySelector('#routineName').focus();
+        }), button('Delete', guarded(() => store.deleteRoutine(routine.id))));
         item.append(actions); routineList.append(item);
       }
+    }
+    if (page === '1' && changedSection('runs', state.runs)) {
       const runs = panel.querySelector('#routineRuns'); runs.replaceChildren();
       for (const run of state.runs.slice().reverse()) {
         const item = row(run.name, `${pretty(run.state)} · ${run.steps.filter(step => step.state === 'completed').length}/${run.steps.length} completed`);
@@ -146,12 +491,9 @@
         }))); memoryList.append(line);
       }
     }
-    if (page === '4' && changedSection('timings', state.timings)) {
-      const timings = panel.querySelector('#timingList'); timings.replaceChildren();
-      for (const sample of OlangaProductivity.statistics(state.timings)) timings.append(row(pretty(sample.phase), `${sample.count} samples · median ${Math.round(sample.median)} ms · p95 ${Math.round(sample.p95)} ms · ${sample.failures} errors/cancellations`));
-      if (!state.timings.length) timings.append(el('p', 'No measurements collected.', 'workspace-help'));
-    }
+    if (page === '4') renderTimings();
   }
+  panel.addEventListener('close', () => { if (!panel.open) render(); });
   store.subscribe(render); render();
   const memoryNotice=el('div',undefined,'memory-insight');memoryNotice.hidden=true;memoryNotice.setAttribute('role','status');
   const memoryNoticeText=el('p'),memoryUndo=button('Undo',guarded(()=>{store.undoLearnedMemory(memoryUndo.dataset.token);memoryNotice.hidden=true;}));
@@ -186,14 +528,30 @@
     const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
     const link = el('a'); link.href = url; link.download = filename; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  function confirmWorkspace(titleText, details, label, action) {
-    const review = el('dialog', undefined, 'workspace-dialog'); review.id = 'workspaceBackupReview';
-    const title = el('h2', titleText); title.id = 'workspaceBackupReviewTitle'; review.setAttribute('aria-labelledby', title.id);
+  function offerDirectRun(routine, steps) {
+    const list = el('ol');
+    for (const step of steps) {
+      validateReviewStep(step.command);
+      list.append(el('li', OlangaProductivity.formatStep(step)));
+    }
+    const command = 'Run routine ' + routine.name;
+    confirmWorkspace('Let “' + routine.name + '” run when you ask?', [
+      el('p', 'Say or type “' + command + '” to run these steps in order without another prompt.'),
+      list,
+      el('p', 'This applies on this PC. Editing or restoring the routine turns it off. You can choose Always review at any time.', 'workspace-help')
+    ], 'Allow direct runs', async () => {
+      await store.allowDirectRun(routine, steps, OlangaIntents.parse);
+      message('Ready. Say “' + command + '” to start.');
+    }, 'routinePermissionReview');
+  }
+  function confirmWorkspace(titleText, details, label, action, id = 'workspaceBackupReview') {
+    const review = el('dialog', undefined, 'workspace-dialog'); review.id = id;
+    const title = el('h2', titleText); title.id = id + 'Title'; review.setAttribute('aria-labelledby', title.id);
     const error = el('p', '', 'workspace-error'); error.setAttribute('role', 'alert');
     const controls = el('div', undefined, 'workspace-actions');
     const approve = button(label, async () => {
       approve.disabled = true;
-      try { await action(); review.close(); } catch (failure) { error.textContent = failure.message || 'Nothing could be restored.'; approve.disabled = false; }
+      try { await action(); review.close(); } catch (failure) { error.textContent = failure.message || 'Olanga couldn’t save this change.'; approve.disabled = false; }
     });
     controls.append(button('Cancel', () => review.close()), approve);
     review.append(title, ...details, error, controls); document.body.append(review);
@@ -271,9 +629,10 @@
     try { status = await window.electronAPI.providerStatus() || {}; } catch (_) {}
     try { appInfo = await window.electronAPI.getAppInfo?.() || null; } catch (_) {}
     try { localStorage.setItem('olanga_health_probe', '1'); localStorage.removeItem('olanga_health_probe'); } catch (_) { writable = false; }
+    const input = window.OlangaAudioInput?.snapshot?.();
     return {
-      online: navigator.onLine, speechInput: store.snapshot().speechInput, storage: { writable, workspaceRecovery: store.recoveryStatus?.() || null, notesRecovery: window.OlangaNotesController?.snapshot?.() || null }, app: appInfo, audioChecks: window.OlangaAudioSetup?.snapshot?.() || null,
-      microphone: { inputs, active: !!(micStream && micStream.active !== false), muted: !!isMicMuted, preferredDeviceId: window.OlangaAudioInput?.snapshot?.().preferredDeviceId || '' },
+      online: navigator.onLine, speechInput: store.speechInput?.() || store.snapshot().speechInput, quickSpeech: store.quickSpeech?.() === true, storage: { writable, workspaceRecovery: store.recoveryStatus?.() || null, notesRecovery: window.OlangaNotesController?.snapshot?.() || null }, app: appInfo, audioChecks: window.OlangaAudioSetup?.snapshot?.() || null,
+      microphone: { inputs, active: !!(micStream && micStream.active !== false), muted: !!isMicMuted, talkOnDemand: input?.talkOnDemand === true, preferredDeviceId: input?.preferredDeviceId || '' },
       wakeWord: { ready: !!isVoskReady },
       gemini: { configured: !!status.configured || !!apiKey, recent: Array.isArray(status.recent) ? status.recent : [], test: isCurrentGeminiTest(lastGeminiTest) ? lastGeminiTest : null },
       voice: { engine: ttsEngine, magpieKey: !!nvidiaApiKey, magpieCoolingDown: typeof magpieUnavailableUntil === 'number' && magpieUnavailableUntil > Date.now(), windowsVoices: synthesis?.getVoices?.().length ?? null, muted: !!isTtsMuted },
@@ -359,7 +718,7 @@
   panel.querySelector('#routineForm').addEventListener('submit', event => {
     event.preventDefault(); guarded(() => {
       store.saveRoutine({ id: editingRoutine, name: panel.querySelector('#routineName').value, lines: panel.querySelector('#routineLines').value.split('\n') }, OlangaIntents.parse);
-      editingRoutine = null; panel.querySelector('#routineForm').reset(); message('Routine saved. Review it before running.');
+      editingRoutine = null; panel.querySelector('#routineForm').reset(); message('Routine saved. You can now ask Olanga to run it.');
     })();
   });
   panel.querySelector('#appsRefresh').addEventListener('click', guarded(async () => {
@@ -378,6 +737,7 @@
     updateState = state;
     const busy = ['checking', 'downloading', 'verifying', 'installing'].includes(state.phase);
     const downloading = state.phase === 'downloading' || (state.phase === 'verifying' && !state.downloaded);
+    updateControls.checkRelease.hidden = state.preview === true;
     updateControls.checkRelease.disabled = busy;
     updateControls.checkRelease.textContent = state.phase === 'checking' ? 'Checking…' : 'Check for updates';
     updateControls.downloadUpdate.hidden = !state.canDownload || busy || state.phase === 'ready';
@@ -389,7 +749,7 @@
     updateControls.releaseNotes.hidden = !state.url || state.phase === 'idle';
     updateControls.releaseStatus.textContent = state.message || 'Check for a newer version of Olanga.';
     updateControls.releaseStatus.classList.toggle('workspace-error', state.phase === 'error' || state.ok === false);
-    updateControls.releaseVersion.textContent = state.installedVersion ? `Installed ${state.installedVersion}` : '';
+    updateControls.releaseVersion.textContent = state.installedVersion ? `${state.preview ? 'Preview' : 'Installed'} ${state.installedVersion}` : '';
     updateControls.releaseProgress.hidden = !downloading;
     updateControls.releaseProgress.value = Number.isFinite(state.progress) ? Math.max(0, Math.min(100, state.progress)) : 0;
     const size = bytes => (Math.max(0, Number(bytes) || 0) / 1048576).toFixed(1) + ' MB';
@@ -446,18 +806,24 @@
       return{handled:false};
     }
   };
-  async function reviewRoutine(routine,previousRun,request,{transient=false,actions:transientActions=null}={}){
+  function validateReviewStep(command) {
+    // Local-only actions do not belong to the provider's vocabulary.
+    if (OlangaIntents.browserActions?.parameters(command) || OlangaIntents.boxScoreParameters?.(command) || OlangaIntents.timerChangeParameters?.(command) || OlangaIntents.taskDates?.statusFilter(command)) return;
+    parseSimpleActionProposal(JSON.stringify({ kind: 'commands', commands: [command] }), [...SIMPLE_ACTION_NAMES]);
+  }
+  async function reviewRoutine(routine,previousRun,request,{transient=false,actions:transientActions=null,runOnce=null}={}){
     if(OlangaProductivity.isRunning(store))throw new Error('A routine is already running. Finish or cancel it before starting another.');
     if(previousRun?.state==='working')throw new Error('This routine is already running.');
     window.cancelRoutineReviews();
-    const actions=transient?transientActions:previousRun?previousRun.steps:routine.lines.flatMap(line=>{const result=OlangaIntents.parse(line,store.options());if(!result)throw new Error('A saved command is no longer supported. Edit the routine before running.');return result.map(action=>({...action,state:'pending'}));});
+    const actions = transient ? transientActions : previousRun ? previousRun.steps :
+      OlangaProductivity.compileRoutine(routine.lines, OlangaIntents.parse, store.options());
     if(!actions.length||actions.length>12)throw new Error('A routine must contain 1–12 supported actions.');
-    for(const action of actions)parseSimpleActionProposal(JSON.stringify({kind:'commands',commands:[action.command]}),[...SIMPLE_ACTION_NAMES]);
+    for (const action of actions) validateReviewStep(action.command);
     const review=el('dialog',undefined,'workspace-dialog routine-review'),reviewedAt=Date.now();
-    const routineFingerprint=routine&&!transient?JSON.stringify(store.snapshot().routines.find(item=>item.id===routine.id)):null;
+    const routineFingerprint = routine && !transient ? JSON.stringify(routine) : null;
     let approved=false;const title=el('h2',previousRun?'Resume: '+previousRun.name:routine.name);title.id='workspaceRoutineTitle-'+(++dialogSequence);review.setAttribute('aria-labelledby',title.id);
     review.append(title,el('p','Only selected unfinished steps will run, in order. Completed steps cannot repeat. Check any uncertain result before selecting it. Say run selected steps, skip step two, or cancel.','workspace-help'));
-    const choices=[];actions.forEach((step,index)=>{const label=el('label',undefined,'workspace-check'),checkbox=el('input');checkbox.type='checkbox';checkbox.disabled=['completed','skipped'].includes(step.state);checkbox.checked=!checkbox.disabled&&!['uncertain','unverified','failed','cancelled','working'].includes(step.state);label.append(checkbox,el('span',OlangaProductivity.formatCommand(step.command)+' · '+pretty(step.state)));review.append(label);choices.push({checkbox,index});});
+    const choices=[];actions.forEach((step,index)=>{const label=el('label',undefined,'workspace-check'),checkbox=el('input');checkbox.type='checkbox';checkbox.disabled=['completed','skipped'].includes(step.state);checkbox.checked=!checkbox.disabled&&!['uncertain','unverified','failed','cancelled','working'].includes(step.state);label.append(checkbox,el('span',OlangaProductivity.formatStep(step)+' · '+pretty(step.state)));review.append(label);choices.push({checkbox,index});});
     const reviewStatus=el('p',undefined,'workspace-error');reviewStatus.setAttribute('role','alert');review.append(reviewStatus);
     const controls=el('div',undefined,'workspace-actions');
     const approveRun=async requestOverride=>{
@@ -465,17 +831,52 @@
       try{
         if(!review.open||approved||activeRoutineReview?.review!==review||Date.now()-reviewedAt>5*60000)throw new Error('This review has expired. Open the routine again.');
         if(routine&&!transient&&JSON.stringify(store.snapshot().routines.find(item=>item.id===routine.id))!==routineFingerprint)throw new Error('The routine changed after review. Open it again before running.');
+        if (routine && !transient && JSON.stringify(actions) !== JSON.stringify(OlangaProductivity.compileRoutine(routine.lines, OlangaIntents.parse, store.options()))) {
+          throw new Error('The saved targets changed after review. Open the routine again.');
+        }
         if(OlangaProductivity.isRunning(store))throw new Error('A routine is already running. Finish or cancel it first.');
         const selected=choices.filter(choice=>choice.checkbox.checked&&!choice.checkbox.disabled).map(choice=>choice.index);if(!selected.length)throw new Error('Select at least one unfinished step.');
-        const run=previousRun||store.createRun(routine,actions,selected);if(previousRun)store.selectRunSteps(run.id,selected);
-        approved=true;activeRoutineReview=null;review.close();panel.close();openReviews.delete(review);review.remove();await runReviewedRoutine(run,selected,requestOverride);
+        const run = runOnce ? null : previousRun || store.createRun(routine,actions,selected);
+        if(previousRun)store.selectRunSteps(run.id,selected);
+        approved=true;activeRoutineReview=null;review.close();panel.close();openReviews.delete(review);review.remove();
+        if (runOnce) await runOnce(selected.map(index => actions[index].command), requestOverride);
+        else await runReviewedRoutine(run,selected,requestOverride);
       }catch(error){reviewStatus.textContent=error.message;approve.disabled=false;if(requestOverride)throw error;}
     };
     const approve=button('Run selected steps',()=>approveRun());controls.append(button('Cancel',()=>review.close()),approve);review.append(controls);document.body.append(review);openReviews.add(review);activeRoutineReview={review,approve:approveRun,choices,actions};
     review.addEventListener('close',()=>{openReviews.delete(review);if(activeRoutineReview?.review===review)activeRoutineReview=null;review.remove();if(!approved&&request)window.OlangaActivity?.finish(request.activityId,'cancelled');},{once:true});review.showModal();
-    return{ok:true,name:previousRun?.name||routine.name,steps:actions.map(action=>OlangaProductivity.formatCommand(action.command)),message:'Ready to run '+(previousRun?.name||routine.name)+'. '+actions.slice(0,4).map(action=>OlangaProductivity.formatCommand(action.command)).join('; ')+(actions.length>4?'; plus '+(actions.length-4)+' more steps in the review.':'.')+' Say run selected steps or cancel.'};
+    return{ok:true,name:previousRun?.name||routine.name,steps:actions.map(OlangaProductivity.formatStep),message:'Ready to run '+(previousRun?.name||routine.name)+'. '+actions.slice(0,4).map(OlangaProductivity.formatStep).join('; ')+(actions.length>4?'; plus '+(actions.length-4)+' more steps in the review.':'.')+' Say run selected steps or cancel.'};
   }
-  window.reviewOlangaRoutine=(name,request)=>{const matches=store.snapshot().routines.filter(routine=>routine.name.toLowerCase()===name.trim().toLowerCase());if(matches.length!==1)throw new Error(matches.length?'Several routines have that name. Choose one in Workspace.':'No routine with that name was found.');return reviewRoutine(matches[0],null,request);};
+  window.reviewOlangaRoutine = async (name, request, { directRequest = false } = {}) => {
+    const matches = store.snapshot().routines.filter(routine => routine.name.toLowerCase() === name.trim().toLowerCase());
+    if (matches.length !== 1) throw new Error(matches.length ? 'Several routines have that name. Choose one in Workspace.' : 'No routine with that name was found.');
+    const routine = matches[0];
+    if (directRequest && request && !document.querySelector('dialog[open]')) {
+      const actions = await store.directRunSteps(routine, OlangaIntents.parse);
+      assertAssistantRequest(request);
+      if (actions && !document.querySelector('dialog[open]')) {
+        if (OlangaProductivity.isRunning(store)) throw new Error('A routine is already running. Finish or cancel it first.');
+        for (const step of actions) validateReviewStep(step.command);
+        const run = store.createRun(routine, actions);
+        await runReviewedRoutine(run, actions.map((_, index) => index), request);
+        return { finished: true };
+      }
+    }
+    return reviewRoutine(routine, null, request);
+  };
+  // A spoken plan uses the same expiring selection dialog as a routine.
+  // Keep the commands in this closure, never in saved routines or run history.
+  window.reviewOlangaPlan = (plan, request, spotifyOnly) => {
+    const actions = plan.map(({ command }) => ({ command, state: 'pending', spotifyOnly }));
+    const runOnce = async (commands, requestOverride) => {
+      const turn = requestOverride || beginAssistantRequest();
+      turn.spotifyOnly = spotifyOnly;
+      if (!requestOverride) acknowledgeAssistantRequest(turn);
+      const result = await dispatchActionPlan({ commands }, '', turn);
+      await finishAssistantTurn(result.spokenResponse, result.wantsFollowUp, turn);
+    };
+    return reviewRoutine({ name: actions.length + ' steps' }, null, request, { transient: true, actions, runOnce });
+  };
   window.reviewOlangaUnfinished=(record,request)=>{
     const eligible=(record?.steps||[]).filter(step=>['failed','skipped'].includes(step.state)&&step.command);
     if(!eligible.length)throw new Error('There are no confirmed unfinished steps to review.');
@@ -485,10 +886,38 @@
     return reviewRoutine(routine,null,request,{transient:true,actions:previous.steps});
   };
   window.OlangaWorkspaceRoutines={list:()=>store.snapshot().routines.map(({id,name})=>({id,name})),review:async id=>{const routine=store.snapshot().routines.find(item=>item.id===id);if(!routine)throw new Error('This routine was removed. Choose another.');const result=await reviewRoutine(routine);return{...result,status:'awaiting-review'};}};
-  async function runReviewedRoutine(run,indices,requestOverride){
-    const request=requestOverride||beginAssistantRequest();if(!requestOverride)acknowledgeAssistantRequest(request);
-    window.OlangaActivity?.plan(request.activityId,indices.map(index=>/^\[([A-Z_]+)/.exec(run.steps[index].command)[1]));setAssistantPlan(request,indices.map(index=>run.steps[index].command));
-    try{const outcome=await OlangaProductivity.executeRun(store,run.id,indices,{signal:request.signal,validate:command=>parseSimpleActionProposal(JSON.stringify({kind:'commands',commands:[command]}),[...SIMPLE_ACTION_NAMES]),dispatch:async command=>{const index=request.steps?.findIndex(step=>step.command===command&&step.state==='pending');if(index>=0)updateAssistantStep(request,index,'working');const result=await applyAssistantCommands(command,request);if(index>=0)updateAssistantStep(request,index,typeof assistantStepResultState==='function'?assistantStepResultState(result):result.results?.some(item=>!item.ok)?'failed':result.results?.some(item=>item.verified===false)?'unverified':'completed');return result;}});request.failed=['failed','interrupted'].includes(outcome.state);if(!request.signal.aborted)await finishAssistantTurn(outcome.messages.join(' ')||'No steps ran.',false,request);}
-    catch(error){request.failed=true;if(!request.signal.aborted)await finishAssistantTurn('The routine did not run. '+error.message,false,request);}
+  async function runReviewedRoutine(run, indices, requestOverride) {
+    const request = requestOverride || beginAssistantRequest();
+    if (!requestOverride) acknowledgeAssistantRequest(request);
+    const selected = [...indices].sort((a, b) => a - b).map(index => run.steps[index]);
+    const commands = selected.map(step => step.command);
+    window.OlangaActivity?.plan(request.activityId, commands.map(command => /^\[([A-Z_]+)/.exec(command)[1]));
+    setAssistantPlan(request, commands, selected);
+    try {
+      const outcome = await OlangaProductivity.executeRun(store, run.id, indices, {
+        signal: request.signal,
+        validate: validateReviewStep,
+        pendingStep(position) {
+          const planned = request.steps?.[position];
+          if (planned?.state === 'cancelled') {
+            const step = window.OlangaActivity?.step(request.activityId, planned.operation);
+            if (step !== undefined) window.OlangaActivity?.receipt(request.activityId, step, 'cancelled', 'Cancelled before dispatch.');
+          }
+          return planned;
+        },
+        async dispatch(command, position) {
+          request.spotifyOnly = selected[position].spotifyOnly === true;
+          updateAssistantStep(request, position, 'working');
+          const result = await applyAssistantCommands(command, request);
+          updateAssistantStep(request, position, assistantStepResultState(result));
+          return result;
+        }
+      });
+      request.failed = ['failed', 'interrupted'].includes(outcome.state);
+      if (!request.signal.aborted) await finishAssistantTurn(outcome.messages.join(' ') || 'No steps ran.', false, request);
+    } catch (error) {
+      request.failed = true;
+      if (!request.signal.aborted) await finishAssistantTurn('The routine stopped. ' + error.message, false, request);
+    }
   }
 })();

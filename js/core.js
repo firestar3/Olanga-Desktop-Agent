@@ -230,8 +230,9 @@ function addCustomWakeWordGroup(phrases, labelOverride) {
     phrases: unique.slice(0, 6),
     createdAt: Date.now()
   };
-  customWakeWordGroups.push(group);
-  persistCustomWakeWordGroups();
+  const previous = customWakeWordGroups;
+  customWakeWordGroups = [...previous, group];
+  try { persistCustomWakeWordGroups(); } catch (error) { customWakeWordGroups = previous; throw error; }
   return group;
 }
 
@@ -304,22 +305,20 @@ function setState(newState, preserveHistory = false) {
   document.body.classList.add(`state-${newState}`);
   refreshOrbAnimation();
   if (typeof refreshMicrophoneMonitor === 'function') refreshMicrophoneMonitor();
+  if (typeof renderTalkButton === 'function') renderTalkButton();
 
   switch (newState) {
     case State.IDLE:
-      lastIdleTime = Date.now();
+      // Refreshing device status is not the end of a reply. Keep the
+      // existing echo cooldown without delaying the first wake on unmute.
+      if (prev !== State.IDLE) lastIdleTime = Date.now();
       // Idle is a microphone/UI state, not the end of a conversation. TTS,
       // silence and desktop review return here before the user's reply.
-      hint.classList.remove('hidden');
-      if (isMicMuted) hint.textContent = 'Microphone muted. Type a command or unmute to use your voice.';
-      else if (!micStream || micStream.active === false) hint.textContent = 'Type a local command, or choose on-device speech in Settings.';
-      else if (!isVoskReady || !voskRecognizer) hint.textContent = 'Wake word is not ready. Press your talk shortcut or type a command.';
-      else hint.innerHTML = 'Say <strong>"Hey Olanga"</strong> (or your custom wake word) to start';
-      // Reset Vosk recognizer to clear old state
-      if (voskRecognizer && !isWakeWordCapturing) {
-          try {
-              voskRecognizer.reset();
-          } catch(e) {}
+      refreshIdleHint();
+      // Native wrappers may support reset. The bundled browser decoder is
+      // retired at capture boundaries and has no reset method.
+      if (!isWakeWordCapturing) {
+        try { voskRecognizer?.reset?.(); } catch (_) {}
       }
       break;
     case State.LISTENING:
@@ -336,6 +335,18 @@ function setState(newState, preserveHistory = false) {
   } catch (_) {}
 }
 
+function refreshIdleHint() {
+  if (currentState !== State.IDLE) return;
+  const audio = !voskRecognizer && window.OlangaAudioInput?.snapshot?.();
+  hint.classList.remove('hidden');
+  if (isMicMuted) hint.textContent = 'Microphone muted. Type a command or unmute to use your voice.';
+  else if (typeof talkOnDemand !== 'undefined' && talkOnDemand) hint.textContent = manualTalkHint();
+  else if (!micStream || micStream.active === false) hint.textContent = 'Type a local command, or choose on-device speech in Settings.';
+  else if (audio?.resuming) hint.textContent = 'Getting the microphone ready…';
+  else if (!isVoskReady || (!voskRecognizer && !audio?.modelReady)) hint.textContent = 'Wake word is not ready. Press your talk shortcut or type a command.';
+  else hint.innerHTML = 'Say <strong>"Hey Olanga"</strong> (or your custom wake word) to start';
+}
+
 async function showMainScreen(options = {}) {
   setupScreen.classList.add('hidden');
   mainScreen.classList.remove('hidden');
@@ -345,10 +356,10 @@ async function showMainScreen(options = {}) {
     floatingIconsWrapper.classList.add('visible');
   }
   if (options.voice === false) { hint.textContent = 'Type a local command, or choose on-device speech in Settings.'; return; }
-  hint.textContent = "Loading offline wake word model...";
+  if (typeof voiceInputConfigured === 'function' && !voiceInputConfigured()) return;
+  if (typeof talkOnDemand === 'undefined' || !talkOnDemand) hint.textContent = 'Loading the wake word model…';
   try {
-    await initVosk({ microphone: true });
-    await initMicrophone();
+    await startConfiguredVoice();
     if (currentState === State.IDLE) setState(State.IDLE);
   } catch(e) {
     console.error("Init error", e);
@@ -518,7 +529,10 @@ function escapeHTML(str) {
 window.addEventListener('beforeunload', () => {
   try { if (micStream) micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} }); } catch (_) {}
   try { audioContext?.close()?.catch(() => {}); } catch (_) {}
-  try { synthesis.cancel(); } catch (_) {}
+  try {
+    if (typeof stopAssistantSpeech === 'function') stopAssistantSpeech();
+    else synthesis.cancel();
+  } catch (_) {}
   try { stopOrbAnimation(); stopClock(); } catch (_) {}
   try { voskModel?.terminate(); } catch (_) {}
 });

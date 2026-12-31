@@ -38,10 +38,12 @@
     setValue(meter, 'value', state.active && !state.muted && Number.isFinite(state.level) ? Math.max(0, Math.min(100, state.level)) : 0);
     setValue(levelRow, 'hidden', !visible());
     setValue(levelStatus, 'textContent', state.muted ? 'The microphone is muted. Unmute on the home screen to check it.'
+      : state.talkOnDemand && !state.active && state.voiceEnabled ? 'Push-to-talk only. The phrase check opens the microphone temporarily.'
       : !state.active ? 'The microphone is off. Enable voice input on the home screen to check it.'
         : state.modelReady === false ? 'Microphone active. The local speech model is still loading.'
           : 'Microphone active. Speak normally and watch for a changing level.');
-    setValue(phraseButton, 'disabled', busy || !api()?.testPhrase || !state.active || !!state.muted || state.modelReady === false);
+    const manualCheck = state.talkOnDemand && state.voiceEnabled && !state.active;
+    setValue(phraseButton, 'disabled', busy || !api()?.testPhrase || !!state.muted || (!manualCheck && (!state.active || state.modelReady === false)));
     setValue(replyButton, 'disabled', busy || !api()?.testReply);
     setValue(refreshButton, 'disabled', busy || refreshing || !api()?.devices);
     setValue(device, 'disabled', busy || !api()?.choose);
@@ -82,9 +84,9 @@
   refreshButton.addEventListener('click', refreshDevices);
   phraseButton.addEventListener('click', async () => {
     if (busy || phraseButton.disabled || !api()?.testPhrase) return;
-    const before = current(); busy = true; render(); announce('Listening locally for 5 seconds. Say “Olanga audio check”.');
+    const before = current(); busy = true; render(); announce('Preparing the local microphone check…');
     try {
-      const result = await api().testPhrase(), after = current();
+      const result = await api().testPhrase(() => announce('Listening locally for 5 seconds. Say “Olanga audio check”.')), after = current();
       const sameDevice = (before.preferredDeviceId || '') === (after.preferredDeviceId || '') && (before.label || '') === (after.label || '');
       phrase = { heard: String(result?.heard || '').slice(0, 200), verified: result?.verified === true && sameDevice, checkedAt: Number.isFinite(result?.checkedAt) ? result.checkedAt : Date.now(), deviceId: before.preferredDeviceId || '', label: String(before.label || '').slice(0, 200), currentDevice: sameDevice };
       announce(!sameDevice ? 'The microphone changed during the check. Try again with the selected device.' : phrase.verified ? 'Local phrase recognized. The selected microphone and local recognizer responded; no command ran and no audio was uploaded.' : `The complete phrase was not recognized.${phrase.heard ? ` Heard: “${phrase.heard}”.` : ' No words were recognized.'} Check the microphone and try again.`, !phrase.verified);

@@ -13,6 +13,7 @@ app.setPath('userData', fs.mkdtempSync(path.join(output, 'profile-')));
 if (!process.argv.includes('--hidden')) process.argv.push('--hidden');
 const report = { passed: false, checks: [], screenshots: [], forbidden: [], errors: [], reads: 0, commands: [], sportsPreferences: [] };
 let main, done = false, allowMediaCommand = false;
+let releaseStart = null;
 let media = { ok: true, verified: true, status: 'Playing', source: 'spotify', title: 'After the Rain', artist: 'Olanga fixture artist', message: 'Authored fixture session' };
 let sports = { enabled: true, liveOnly: true, team: 'gs', teamName: 'Golden State Warriors', state: 'ready', updatedAt: Date.now(), stale: false,
   game: { id: 'fixture-game', state: 'live', detail: 'Q4 2:14', away: { abbr: 'GSW', name: 'Golden State Warriors', score: 108 }, home: { abbr: 'LAL', name: 'Los Angeles Lakers', score: 105 } } };
@@ -23,11 +24,19 @@ ipcMain.handle = (channel, callback) => handle(channel, (event, ...args) => {
   if (channel === 'media-get-snapshot') { report.reads++; return { ...media }; }
   if (channel === 'sports-get-snapshot') return sports;
   if (channel === 'media-control') {
-    if (!allowMediaCommand || !['PREV', 'PLAY_PAUSE', 'NEXT'].includes(args[0]) || args[1] !== true) {
+    if (!allowMediaCommand || !['PREV', 'PAUSE', 'PLAY', 'NEXT'].includes(args[0]) || args[1] !== true) {
       report.forbidden.push('unexpected-media-control'); throw Error('Unexpected media action in fixture');
     }
     report.commands.push(args);
-    if (args[0] === 'PLAY_PAUSE') media = { ...media, status: media.status === 'Playing' ? 'Paused' : 'Playing' };
+    if (args[0] === 'PLAY' && media.status === 'Closed') {
+      return new Promise(resolve => { releaseStart = success => {
+        releaseStart = null;
+        if (!success) return resolve({ ok: false, verified: false, message: 'Sign in to Spotify first.' });
+        media = { ok: true, verified: true, source: 'spotify', status: 'Playing', title: 'First track', artist: 'Fixture' };
+        resolve({ ...media });
+      }; });
+    }
+    if (args[0] === 'PLAY' || args[0] === 'PAUSE') media = { ...media, status: args[0] === 'PLAY' ? 'Playing' : 'Paused' };
     return { ...media };
   }
   if (forbidden.has(channel)) { report.forbidden.push(channel); throw Error('Disabled in companion fixture: ' + channel); }
@@ -241,7 +250,7 @@ app.whenReady().then(async () => {
       await layout('home-after-' + screenId);
       report.checks.push(screenId + ': whole rail hidden, media polling paused over10.5seconds; Home restores cards and latest scores without layout changes');
     }
-    for (const [selector, action] of [['#companionMediaPrevious', 'PREV'], ['#companionMediaToggle', 'PLAY_PAUSE'], ['#companionMediaNext', 'NEXT']]) {
+    for (const [selector, action] of [['#companionMediaPrevious', 'PREV'], ['#companionMediaToggle', 'PAUSE'], ['#companionMediaToggle', 'PLAY'], ['#companionMediaNext', 'NEXT']]) {
       await until(() => evaluate(selector => !document.querySelector(selector).disabled, selector), 'Music control did not become ready');
       const before = report.commands.length; allowMediaCommand = true;
       await click(selector);
@@ -255,11 +264,40 @@ app.whenReady().then(async () => {
     const readsBeforeHidden = report.reads;
     await pause(10500);
     assert.equal(report.reads, readsBeforeHidden, 'hidden app notification stops recurring media observations');
+    media = { ok: false, source: 'spotify', verified: true, status: 'Closed', reason: 'no-session' };
     main.webContents.send('app-visibility-changed', { visible: true, revision: 101 });
     await until(() => report.reads > readsBeforeHidden, 'Showing the app did not refresh media');
     report.checks.push('Visibility notification pauses and resumes media polling while fixture window remains offscreen');
+    const idlePlay = () => evaluate(() => {
+      const button = document.getElementById('companionMediaToggle');
+      const hint = document.getElementById('companionTrackArtist');
+      return !button.disabled && button.title === 'Play Spotify' && hint.scrollWidth <= hint.clientWidth + 1 &&
+        document.getElementById('companionMediaPrevious').disabled && document.getElementById('companionMediaNext').disabled;
+    });
+    await until(idlePlay, 'Only Play should be enabled without a Spotify session');
+    assert.deepEqual(report.commands.map(command => command[0]), ['PREV', 'PAUSE', 'PLAY', 'NEXT']);
+    for (const success of [false, true]) {
+      const before = report.commands.length;
+      allowMediaCommand = true;
+      await click('#companionMediaToggle');
+      await until(() => !!releaseStart, 'No request to start Spotify');
+      await evaluate(() => document.getElementById('companionMediaToggle').click());
+      allowMediaCommand = false;
+      assert.equal(await evaluate(() => document.getElementById('companionMediaToggle').disabled), true);
+      assert.equal(report.commands.length, before + 1);
+      assert.deepEqual(report.commands.at(-1), ['PLAY', true, undefined]);
+      releaseStart(success);
+      if (!success) {
+        await until(idlePlay, 'An unsuccessful start should allow a retry');
+        assert.equal(await evaluate(() => document.getElementById('companionMusicMessage').innerText), 'Sign in to Spotify first.');
+      }
+    }
+    await until(() => evaluate(() => document.getElementById('companionMediaToggle').title === 'Pause' &&
+      document.getElementById('companionTrackTitle').textContent === 'First track' &&
+      document.getElementById('companionMusicMessage').hidden), 'Verified track did not replace the idle prompt');
+    report.checks.push('Idle Spotify starts only on click, ignores repeated clicks, reports failure and accepts an explicit retry');
     assert.equal(main.isVisible(), false);
-    assert.deepEqual(report.commands.map(command => command[0]), ['PREV', 'PLAY_PAUSE', 'NEXT']);
+    assert.deepEqual(report.commands.map(command => command[0]), ['PREV', 'PAUSE', 'PLAY', 'NEXT', 'PLAY', 'PLAY']);
     report.errors.push(...await evaluate(() => window.companionErrors));
     assert.deepEqual(report.errors, []); assert.deepEqual(report.forbidden, []);
     finish(0);

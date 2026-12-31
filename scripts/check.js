@@ -8,6 +8,17 @@ if (lock.version !== pkg.version || lock.packages[''].version !== pkg.version) t
 if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + pkg.version) throw new Error('Release tag must match package.json version');
 const required = ['main.js', 'preload.js', 'index.html', 'styles.css', 'settings.css', 'backup-center.css', 'news.css', 'PRIVACY.md', 'assets/fonts/Outfit.ttf', 'assets/fonts/OFL.txt', 'desktop-workflows.css', 'status-indicator.html', 'status-indicator.js', 'status-indicator.css', 'status-indicator-preload.js', 'desktop/automation.js', 'desktop/input-helper.ps1', 'desktop/status-overlay.js', 'shared/quick-actions.js', 'shared/action-plan.js', 'js/desktop-workflows.js', 'icon.png', 'assets/icons/icon.ico', 'assets/icons/orb.svg', 'vosk-model-v2.tar.gz'];
 required.push('companion-cards.css', 'js/companion-cards.js', 'desktop/sports-service.js');
+required.push('shared/task-dates.js', 'shared/browser-actions.js', 'shared/nba.js', 'desktop/browser-navigation.js', 'desktop/box-score.js');
+required.push('desktop/app-host.cs', 'desktop/app-target.cs', 'desktop/app-system.cs');
+required.push('scripts/build-speech-runtime.js', 'scripts/speech-matrix.js', 'scripts/speech-search.js', 'docs/VOSK_BROWSER_LICENSE.txt');
+required.push('desktop/nvidia-tts.js');
+if (pkg.build.beforePack !== './scripts/build-speech-runtime.js' ||
+    !pkg.build.files.some(entry => entry.from === 'build/speech' && entry.to === 'build/speech' &&
+      ['vosk.js', 'vosk-worker.js', 'LICENSE.txt'].every(name => entry.filter?.includes(name)))) {
+  throw new Error('Missing offline speech runtime in package configuration');
+}
+required.push('desktop/app-native.cs', 'desktop/system-audio.cs', 'desktop/volume-host.cs', 'desktop/spotify-status.cs', 'scripts/build-windows-helpers.js');
+required.push('desktop/helper-startup.js', 'desktop/media-runtime.cs', 'desktop/playback-host.cs', 'desktop/spotify-window.cs');
 for (const file of required) {
   if (!fs.existsSync(path.join(root, file))) throw new Error('Missing application asset: ' + file);
 }
@@ -17,6 +28,9 @@ for (const file of ['assets/icons/icon.ico', 'icon.png', 'status-indicator.js', 
 }
 if (!pkg.build.files.includes('companion-cards.css')) throw new Error('Missing packaged companion styles');
 if (!pkg.build.asarUnpack.includes('desktop/*.ps1')) throw new Error('Native helper must be outside ASAR');
+if (!pkg.build.asarUnpack.includes('desktop/app-native.cs') || !pkg.build.asarUnpack.includes('desktop/system-audio.cs') || pkg.build.afterPack !== './scripts/build-windows-helpers.js') {
+  throw new Error('Windows media helpers and the volume fallback must be packaged');
+}
 if (!pkg.build.extraResources.some(item => item.from === 'extensions' && item.to === 'extensions')) throw new Error('Companions must be accessible outside ASAR for installation');
 const modelHeader = Buffer.alloc(2);
 const modelFile = fs.openSync(path.join(root, 'vosk-model-v2.tar.gz'), 'r');

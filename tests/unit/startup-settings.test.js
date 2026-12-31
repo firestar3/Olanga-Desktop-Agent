@@ -14,7 +14,7 @@ function element() {
     appendChild(child) { this.children.push(child); }, addEventListener() {}, querySelector() { return element(); }, querySelectorAll() { return []; } };
 }
 function settingsRenderer(options = {}) {
-  const calls = { saves: [], model: 0, microphone: 0, errors: [] };
+  const calls = { saves: [], disabled: 0, model: 0, microphone: 0, errors: [] };
   const values = new Map(Object.entries(options.legacy || {})); let inputMode = 'cloud';
   const context = vm.createContext({
     OlangaPrefs: require('../../shared/prefs-schema'), OlangaNvidiaKey: require('../../shared/nvidia-key'), OlangaGeminiKeys: require('../../shared/gemini-keys'),
@@ -30,11 +30,28 @@ function settingsRenderer(options = {}) {
     localStorage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => { if (options.removeError) throw new Error('storage unavailable'); values.delete(key); } },
     initVosk() { calls.model++; return options.model?.() || Promise.resolve(); },
     initMicrophone() { calls.microphone++; context.micStream = { active: true }; return Promise.resolve(true); },
+    stopUnavailableSpeechInput() { calls.disabled++; context.micStream = null; },
     showError: message => calls.errors.push(message), console: { warn() {}, log() {} }
   });
   vm.runInContext(source('js/settings.js'), context);
   return { context, calls, values, mode: () => inputMode };
 }
+
+test('dismissing an IME candidate keeps a request open, regular Escape still stops it', () => {
+  const { context: c } = settingsRenderer();
+  let cancelled = 0, closed = 0;
+  c.State = { THINKING: 1, IDLE: 0 };
+  c.currentState = c.State.THINKING;
+  c.window.OlangaAudioInput = { cancelOpening: () => { closed++; } };
+  c.cancelAssistantRequest = () => { cancelled++; };
+  c.setState = state => { c.currentState = state; };
+  c.handleAssistantEscape({ key: 'Escape', isComposing: true });
+  c.handleAssistantEscape({ key: 'Escape', keyCode: 229 });
+  c.handleAssistantEscape({ key: 'Enter' });
+  assert.deepEqual([cancelled, closed, c.currentState], [0, 0, 1]);
+  c.handleAssistantEscape({ key: 'Escape' });
+  assert.deepEqual([cancelled, closed, c.currentState], [1, 1, 0]);
+});
 
 test('setup does not activate an unsaved key, and duplicate submits share the save guard', async () => {
   const failed = settingsRenderer({ save: () => Promise.reject(new Error('disk full')) });
@@ -156,14 +173,45 @@ test('an explicit secure empty entry remains deleted even if legacy cleanup fail
   assert.equal(h.values.size, 2, 'the undeletable plaintext copy remains inactive');
 });
 
-test('quitting disposes media, desktop automation and the overlay without referencing obsolete launch state', () => {
-  const handlers = [], calls = [], app = { on: (_, handler) => handlers.push(handler) };
+test('unloading the renderer stops queued speech before a late reply can hand it to Windows', () => {
+  const core = source('js/core.js');
+  const start = core.indexOf("window.addEventListener('beforeunload'");
+  const end = core.indexOf('// Ensure voices are loaded', start);
+  assert.ok(start > 0 && end > start);
+  for (const initialized of [false, true]) {
+    let close;
+    const called = [];
+    vm.runInNewContext(core.slice(start, end), {
+      window: { addEventListener(type, handler) { assert.equal(type, 'beforeunload'); close = handler; } },
+      micStream: { getTracks: () => [{ stop: () => called.push('input') }] },
+      audioContext: { close: async () => called.push('audio') },
+      synthesis: { cancel: () => called.push('native') },
+      ...(initialized ? { stopAssistantSpeech: () => called.push('speech') } : {}),
+      stopOrbAnimation: () => called.push('orb'), stopClock: () => called.push('clock'),
+      voskModel: { terminate: () => called.push('model') }
+    });
+    close();
+    assert.deepEqual(called, ['input', 'audio', initialized ? 'speech' : 'native', 'orb', 'clock', 'model']);
+  }
+});
+
+test('quitting disposes active services without starting the optional voice client', () => {
   const main = source('main.js');
-  const start = main.indexOf("app.on('before-quit', () => {\n") >= 0 ? main.indexOf("app.on('before-quit', () => {\n") : main.indexOf("app.on('before-quit', () => {\r\n");
+  const start = main.search(/app\.on\('before-quit', \(\) => \{\r?\n/);
   const end = main.indexOf("trustedMainIpc.on('window-minimize'", start);
-  vm.runInNewContext(main.slice(start, end), { app, mediaController: { dispose: () => calls.push('media') }, stopMediaObservation: () => calls.push('media-observation'), sportsService: { dispose: () => calls.push('sports') }, desktopAutomation: { dispose: () => calls.push('desktop') }, destroyStatusIndicatorWindow: () => calls.push('overlay') });
-  handlers[0]();
-  assert.equal(app.isQuiting, true); assert.deepEqual(calls, ['media', 'media-observation', 'sports', 'desktop', 'overlay']);
+  assert.ok(start >= 0 && end > start);
+  for (const loaded of [false, true]) {
+    const handlers = [], calls = [], app = { on: (_, handler) => handlers.push(handler) };
+    const service = name => ({ dispose: () => calls.push(name) });
+    vm.runInNewContext(main.slice(start, end), {
+      app, mediaController: service('media'), stopMediaObservation: () => calls.push('media-observation'),
+      sportsService: service('sports'), nvidiaSpeech: loaded ? service('voice') : undefined,
+      desktopAutomation: service('desktop'), destroyStatusIndicatorWindow: () => calls.push('overlay')
+    });
+    handlers[0]();
+    assert.equal(app.isQuiting, true);
+    assert.deepEqual(calls, ['media', 'media-observation', 'sports', ...(loaded ? ['voice'] : []), 'desktop', 'overlay']);
+  }
 });
 
 test('sports polling resumes only when both the system and pinned overlay are active', () => {
@@ -221,6 +269,41 @@ test('a failed first key save leaves local input usable and the key available fo
   assert.equal(h.context.addKeyBtn.disabled, false);
 });
 
+test('keyless cloud input stops voice only after a successful setting or last-key change', async () => {
+  for (const mode of ['cloud', 'offline', 'offline-general']) {
+    for (const fail of [true, false]) {
+      const h = settingsRenderer({ save: () => fail ? Promise.reject(new Error('save failed')) : Promise.resolve() });
+      Object.assign(h.context, { apiKeys: ['only'], apiKey: 'only' });
+      await h.context.changeSpeechInput({ value: mode });
+      assert.equal(h.calls.microphone, 1);
+      await h.context.removeGeminiKey(0);
+      assert.equal(h.calls.disabled, !fail && mode === 'cloud' ? 1 : 0);
+      assert.equal(!!h.context.micStream, fail || mode !== 'cloud');
+    }
+  }
+  const h = settingsRenderer();
+  await h.context.changeSpeechInput({ value: 'offline' });
+  await h.context.changeSpeechInput({ value: 'cloud' });
+  assert.equal(h.calls.disabled, 1);
+  assert.equal(h.context.micStream, null);
+  await h.context.changeSpeechInput({ value: 'offline' });
+  assert.equal(h.calls.microphone, 2);
+});
+
+test('a stale Home request after key removal cannot start voice', async () => {
+  const h = settingsRenderer();
+  h.context.mainScreen = element();
+  Object.assign(h.context, {
+    setupScreen: element(), hint: element(), State: { IDLE: 'idle' }, currentState: 'idle',
+    startConfiguredVoice: () => { h.calls.microphone++; },
+    setState() {}, document: { querySelector() { return null; } }
+  });
+  const core = source('js/core.js');
+  vm.runInContext(core.slice(core.indexOf('async function showMainScreen('), core.indexOf('// ORB CANVAS ANIMATION')), h.context);
+  await h.context.showMainScreen();
+  assert.equal(h.calls.microphone, 0);
+});
+
 test('a superseded speech setting cannot start the microphone or overwrite the latest selection', async () => {
   for (const fail of [false, true]) {
     const loaded = deferred();
@@ -233,6 +316,42 @@ test('a superseded speech setting cannot start the microphone or overwrite the l
     assert.equal(h.mode(), 'cloud'); assert.equal(select.value, 'cloud');
     assert.equal(h.calls.microphone, 0); assert.deepEqual(h.calls.errors, []);
   }
+});
+
+test('speech settings show natural dictation guidance only for the selected mode and restore it after a failed change', async () => {
+  const { context, calls } = settingsRenderer();
+  const select = element(), quick = element(), row = element(), hint = element();
+  const original = hint.textContent = 'Local speech options';
+  const nodes = { speechInputSelect: select, quickSpeechToggle: quick, quickSpeechSetting: row, speechInputHint: hint };
+  context.document.getElementById = id => nodes[id];
+  const store = context.window.OlangaWorkspace;
+  store.preference('speechInput', 'offline-general');
+  store.speechInput = () => store.snapshot().speechInput;
+  store.quickSpeech = () => true;
+  let change;
+  select.addEventListener = (name, handler) => { if (name === 'change') change = handler; };
+  context.bindSpeechInputSettings();
+  const guidance = hint.textContent;
+  assert.match(guidance, /Speak naturally/);
+  assert.match(guidance, /Format text/);
+  assert.match(guidance, /on this PC/);
+  assert.match(guidance, /Gemini/);
+  assert.ok(quick.disabled && row.hidden);
+  assert.equal(calls.microphone, 0);
+  for (const mode of ['offline', 'cloud', 'offline-general']) {
+    select.value = mode;
+    await change();
+    assert.equal(hint.textContent, mode === 'offline-general' ? guidance : original);
+    assert.equal(quick.disabled, mode !== 'offline');
+    assert.equal(quick.checked, mode === 'offline');
+    assert.equal(row.hidden, mode !== 'offline');
+  }
+  store.preference = () => { throw new Error('Could not save'); };
+  select.value = 'cloud';
+  await change();
+  assert.equal(select.value, 'offline-general');
+  assert.equal(hint.textContent, guidance);
+  assert.equal(calls.errors.at(-1), 'Could not save');
 });
 
 test('selecting offline speech starts keyless voice input and cloud retains voice when a key exists', async () => {
@@ -252,17 +371,20 @@ test('local setup and idle hints never claim the microphone is listening when ab
     micStream: null, isMicMuted: false, voskRecognizer: null, isVoskReady: false, isWakeWordCapturing: false,
     hint: element(), setupScreen: element(), mainScreen: element(),
     document: { body: element(), querySelector: () => element() }, window: {}, console: { log() {}, error() {} },
-    initVosk: async () => { voiceStarts++; }, initMicrophone: async () => { voiceStarts++; }, showError() {}
+    startConfiguredVoice: async () => { voiceStarts++; }, showError() {}
   });
   const core = source('js/core.js');
   vm.runInContext(core.slice(core.indexOf('function setState('), core.indexOf('// ORB CANVAS ANIMATION')), context);
   await context.showMainScreen({ voice: false });
   assert.equal(voiceStarts, 0); assert.equal(context.currentState, 'thinking');
   context.setState('idle'); assert.match(context.hint.textContent, /Type a local command/);
+  assert.ok(context.lastIdleTime > 0);
+  context.lastIdleTime = 42;
   context.micStream = { active: true }; context.isMicMuted = true;
   context.setState('idle'); assert.match(context.hint.textContent, /Microphone muted/);
   context.isMicMuted = false; context.setState('idle');
   assert.match(context.hint.textContent, /Wake word is not ready/);
   context.isVoskReady = true; context.voskRecognizer = { reset() {} }; context.setState('idle');
   assert.match(context.hint.innerHTML, /Hey Olanga/);
+  assert.equal(context.lastIdleTime, 42, 'Refreshing microphone status must not re-arm the wake cooldown');
 });

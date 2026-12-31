@@ -1,17 +1,7 @@
 'use strict';
 
-const NBA_TEAMS = Object.freeze([
-  ['atl', 'Atlanta Hawks'], ['bos', 'Boston Celtics'], ['bkn', 'Brooklyn Nets'], ['cha', 'Charlotte Hornets'],
-  ['chi', 'Chicago Bulls'], ['cle', 'Cleveland Cavaliers'], ['dal', 'Dallas Mavericks'], ['den', 'Denver Nuggets'],
-  ['det', 'Detroit Pistons'], ['gs', 'Golden State Warriors'], ['hou', 'Houston Rockets'], ['ind', 'Indiana Pacers'],
-  ['lac', 'LA Clippers'], ['lal', 'Los Angeles Lakers'], ['mem', 'Memphis Grizzlies'], ['mia', 'Miami Heat'],
-  ['mil', 'Milwaukee Bucks'], ['min', 'Minnesota Timberwolves'], ['no', 'New Orleans Pelicans'], ['ny', 'New York Knicks'],
-  ['okc', 'Oklahoma City Thunder'], ['orl', 'Orlando Magic'], ['phi', 'Philadelphia 76ers'], ['phx', 'Phoenix Suns'],
-  ['por', 'Portland Trail Blazers'], ['sac', 'Sacramento Kings'], ['sa', 'San Antonio Spurs'], ['tor', 'Toronto Raptors'],
-  ['utah', 'Utah Jazz'], ['wsh', 'Washington Wizards']
-].map(([id, name]) => Object.freeze({ id, name })));
+const { NBA_TEAMS, TEAM_ALIASES } = require('../shared/nba');
 const TEAM_IDS = new Set(NBA_TEAMS.map(team => team.id));
-const TEAM_ALIASES = Object.freeze({ gsw: 'gs', nop: 'no', nyk: 'ny', sas: 'sa', uta: 'utah', was: 'wsh', brk: 'bkn' });
 const BASE_URL = 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/';
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 6500;
@@ -110,24 +100,34 @@ function nextInterval(game, now) {
   // across midnight, rather than sleeping past it on an off-day interval.
   return untilTipOff > 15 * 60000 ? Math.min(interval, untilTipOff - 15 * 60000) : interval;
 }
-async function readBoundedJson(response) {
-  if (Number(response.headers?.get?.('content-length')) > MAX_RESPONSE_BYTES) { await response.body?.cancel?.(); throw new SportsFeedError('invalid'); }
+function discardFeed(body) {
+  try { body?.cancel?.()?.catch?.(() => {}); } catch { /* The response may already be closed. */ }
+}
+async function readBoundedJson(response, signal) {
+  if (Number(response.headers?.get?.('content-length')) > MAX_RESPONSE_BYTES) { discardFeed(response.body); throw new SportsFeedError('invalid'); }
   let text;
   if (!response.body?.getReader) {
     text = await response.text();
+    if (signal?.aborted) throw new SportsFeedError('cancelled');
     if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) throw new SportsFeedError('invalid');
   } else {
     const reader = response.body.getReader(), chunks = []; let bytes = 0;
+    const cancel = () => discardFeed(reader);
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
       while (true) {
         const chunk = await reader.read();
+        if (signal?.aborted) throw new SportsFeedError('cancelled');
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
-        if (bytes > MAX_RESPONSE_BYTES) { await reader.cancel(); throw new SportsFeedError('invalid'); }
+        if (bytes > MAX_RESPONSE_BYTES) { discardFeed(reader); throw new SportsFeedError('invalid'); }
         chunks.push(Buffer.from(chunk.value));
       }
       text = Buffer.concat(chunks).toString('utf8');
-    } finally { reader.releaseLock(); }
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      reader.releaseLock();
+    }
   }
   try { return JSON.parse(text); } catch (_) { throw new SportsFeedError('invalid'); }
 }
@@ -135,7 +135,7 @@ async function readBoundedJson(response) {
 function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}, now = Date.now, setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout } = {}) {
   let preferences = normalizeSportsPreferences(), active = false, disposed = false;
   let timer = null, run = null, revision = 0, failures = 0, lastAttempt = -Infinity;
-  const schedules = new Map();
+  const schedules = new Map(), pendingSchedules = new Map();
   const initial = () => ({ ...preferences, teamName: NBA_TEAMS.find(team => team.id === preferences.team).name,
     state: 'idle', game: null, updatedAt: null, stale: false, error: null, refreshing: false, source: 'ESPN' });
   let snapshot = initial();
@@ -173,8 +173,13 @@ function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}
       if (controller.signal.aborted) throw new SportsFeedError('cancelled');
       return await Promise.race([interrupted, (async () => {
         const response = await fetchImpl(BASE_URL + relative, { signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store', headers: { Accept: 'application/json' } });
-        if (!response.ok) { await response.body?.cancel?.(); throw new SportsFeedError('unavailable'); }
-        return parseEvents(await readBoundedJson(response));
+        if (controller.signal.aborted || !response.ok) {
+          discardFeed(response.body);
+          throw new SportsFeedError(controller.signal.aborted ? 'cancelled' : 'unavailable');
+        }
+        const data = await readBoundedJson(response, controller.signal);
+        if (controller.signal.aborted) throw new SportsFeedError('cancelled');
+        return parseEvents(data);
       })()]);
     } finally {
       clearTimeoutImpl(timeout);
@@ -183,12 +188,54 @@ function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}
       controller.abort();
     }
   }
+  // A card refresh and a spoken lookup can need the same schedule. Share
+  // only the in-flight download, never a previous answer to a voice request.
+  function requestSchedule(team, signal) {
+    if (disposed || signal?.aborted) return Promise.reject(new SportsFeedError('cancelled'));
+    let group = pendingSchedules.get(team);
+    if (!group) {
+      group = { controller: new AbortController(), readers: new Set() };
+      pendingSchedules.set(team, group);
+      const complete = (events, error) => {
+        if (pendingSchedules.get(team) === group) pendingSchedules.delete(team);
+        for (const finish of group.readers) finish(events, error);
+        group.readers.clear();
+      };
+      request('teams/' + team + '/schedule', group.controller.signal)
+        .then(events => complete(events), error => complete(null, error));
+    }
+    return new Promise((resolve, reject) => {
+      function finish(events, error) {
+        signal?.removeEventListener('abort', abort);
+        if (events) resolve(events);
+        else reject(error);
+      }
+      function abort() {
+        group.readers.delete(finish);
+        if (!group.readers.size && pendingSchedules.get(team) === group) {
+          pendingSchedules.delete(team);
+          group.controller.abort();
+        }
+        finish(null, new SportsFeedError('cancelled'));
+      }
+      group.readers.add(finish);
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
   async function getGames(team, signal) {
     const today = dateKey(now()), yesterday = previousDateKey(today);
-    const boards = await Promise.allSettled([
-      request('scoreboard?dates=' + today, signal),
-      request('scoreboard?dates=' + yesterday, signal)
-    ]);
+    const current = request('scoreboard?dates=' + today, signal);
+    const boardsReady = Promise.allSettled([current, request('scoreboard?dates=' + yesterday, signal)]);
+    // A live game that started today outranks yesterday's games. Release
+    // the other download when the refresh finishes, even if it has stalled.
+    const events = await current.catch(() => null);
+    if (signal.aborted) throw new SportsFeedError('cancelled');
+    const live = events && chooseGame(events, team, now());
+    if (live?.state === 'live' && Date.parse(live.startAt) <= now() && dateKey(Date.parse(live.startAt)) === today) {
+      return live;
+    }
+    const boards = await boardsReady;
     if (boards.every(result => result.status === 'rejected')) throw boards[0].reason;
     const completeBoards = boards.every(result => result.status === 'fulfilled');
     const games = [...(boards[1].value || []), ...(boards[0].value || [])];
@@ -202,7 +249,7 @@ function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}
     const urgent = cachedGame && nextInterval(cachedGame, now()) === LIVE_INTERVAL_MS;
     if (cached && completeBoards && !urgent && now() - cached.at < SCHEDULE_CACHE_MS && now() >= cached.at) scheduleGames = cached.games;
     else {
-      scheduleGames = await request('teams/' + team + '/schedule', signal);
+      scheduleGames = await requestSchedule(team, signal);
       if (!signal.aborted) schedules.set(team, { at: now(), games: scheduleGames });
     }
     // The scoreboard wins over a cached schedule when both mention the game.
@@ -212,6 +259,42 @@ function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}
     // instead of clearing a live card and sleeping for the off-day interval.
     if (!game && !completeBoards) throw boards.find(result => result.status === 'rejected').reason;
     return game;
+  }
+  // A one-off request does not subscribe to polling, change the followed
+  // team or publish to the live card. An upcoming game has no box score.
+  async function findScore(team, game, signal) {
+    if (disposed || signal?.aborted || !TEAM_IDS.has(team) || !['latest', 'live', 'final', 'next'].includes(game)) {
+      throw new SportsFeedError('invalid');
+    }
+    const current = snapshot.game, at = now();
+    const age = at - Date.parse(snapshot.updatedAt);
+    if (!snapshot.stale && snapshot.team === team && age >= 0 && age < LIVE_INTERVAL_MS &&
+        current?.state === 'live' && ['latest', 'live'].includes(game) &&
+        Date.parse(current.startAt) <= at && at - Date.parse(current.startAt) < 18 * 3600000) {
+      return structuredClone(current);
+    }
+    const events = await requestSchedule(team, signal);
+    if (disposed || signal?.aborted) throw new SportsFeedError('cancelled');
+    const checkedAt = now();
+    let best, bestStart;
+    for (const event of events) {
+      if (!includesTeam(event, team)) continue;
+      const start = Date.parse(event.startAt);
+      if (game === 'next') {
+        if (event.state !== 'pre' || start <= checkedAt || (best && start >= bestStart)) continue;
+      } else {
+        if (start > checkedAt || (best && start <= bestStart) || !['live', 'final'].includes(event.state)) continue;
+        if (event.state === 'live' && checkedAt - start >= 18 * 3600000) continue;
+        if (game !== 'latest' && game !== event.state) continue;
+      }
+      best = event;
+      bestStart = start;
+    }
+    return best ? structuredClone(best) : null;
+  }
+  async function findBoxScore(team, game, signal) {
+    if (game === 'next') throw new SportsFeedError('invalid');
+    return (await findScore(team, game, signal))?.id || null;
   }
   function refresh(force = false) {
     if (!enabled()) return Promise.resolve(getSnapshot());
@@ -275,9 +358,11 @@ function createSportsService({ fetchImpl = globalThis.fetch, onUpdate = () => {}
     if (disposed) return;
     disposed = true;
     cancel();
+    for (const group of pendingSchedules.values()) group.controller.abort();
+    pendingSchedules.clear();
     schedules.clear();
   }
-  return { configure, setActive, refresh: () => refresh(false), getSnapshot, dispose };
+  return { configure, setActive, refresh: () => refresh(false), getSnapshot, findBoxScore, findScore, dispose };
 }
 
 module.exports = { createSportsService, NBA_TEAMS, normalizeSportsPreferences, normalizeEvent, parseEvents, chooseGame, dateKey, previousDateKey, nextInterval, readBoundedJson,

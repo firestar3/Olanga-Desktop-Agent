@@ -14,13 +14,19 @@
   let runner = OlangaSchedules.createRunner(store, runnerOptions);
   let restoreSuspended = false, pendingTick = null;
   let render = () => {}, lastError = '';
-  let interval = null;
+  let wakeup = null;
   let disposed = false;
   function syncSchedulePolling() {
-    const state = store.snapshot();
-    const needed = !disposed && !restoreSuspended && !state.error && state.items.some(item => item.enabled && item.nextAt !== null);
-    if (needed && interval === null) interval = setInterval(tick, 5000);
-    else if (!needed && interval !== null) { clearInterval(interval); interval = null; }
+    if (wakeup !== null) clearTimeout(wakeup);
+    wakeup = null;
+    if (disposed || restoreSuspended || pendingTick) return;
+    const next = store.nextDeadline();
+    if (next === null) return;
+    // Always honor the nearest deadline. Native clock events handle Windows
+    // time changes immediately, with a minute fallback for other hosts.
+    // A failed write must not cause a tight retry loop on an overdue item.
+    const delay = Math.max(lastError ? 5000 : 0, Math.min(60000, next - Date.now()));
+    wakeup = setTimeout(tick, delay);
   }
   // Calendar imports and the schedules page share this store. Start and stop
   // delivery checks whenever either changes it; empty/disabled schedules sleep.
@@ -31,7 +37,9 @@
   }
   wrapMutations();
   async function tick() {
-    if (restoreSuspended) return;
+    if (disposed || restoreSuspended || pendingTick) return;
+    if (wakeup !== null) clearTimeout(wakeup);
+    wakeup = null;
     try { pendingTick = runner.tick(); if (await pendingTick) render(); lastError = ''; }
     catch (error) { if (lastError !== error.message) { lastError = error.message; console.warn('[Olanga] Schedule delivery stopped:', error.message); } }
     finally { pendingTick = null; syncSchedulePolling(); }
@@ -87,6 +95,6 @@
   window.addEventListener('focus', tick);
   const unsubscribeClock = window.electronAPI?.onAppClockChanged?.(tick);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
-  window.addEventListener('beforeunload', () => { disposed = true; clearInterval(interval); interval = null; unsubscribeClock?.(); }, { once: true });
+  window.addEventListener('beforeunload', () => { disposed = true; syncSchedulePolling(); unsubscribeClock?.(); }, { once: true });
   tick();
 })();

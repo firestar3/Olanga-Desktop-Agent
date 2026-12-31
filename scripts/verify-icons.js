@@ -259,7 +259,7 @@ function assertPeIcons(buffer, expected, label = 'Executable') {
   return { groups: groups.length, sizes: expected.map(image => image.width) };
 }
 
-function verifyIcons({ root = path.resolve(__dirname, '..'), packaged = false, buildDir = process.env.OLANGA_BUILD_DIR || 'dist', uninstaller } = {}) {
+function verifyIcons({ root = path.resolve(__dirname, '..'), packaged = false, unpackedOnly = false, buildDir = process.env.OLANGA_BUILD_DIR || 'dist', uninstaller } = {}) {
   const source = decodePng(fs.readFileSync(path.join(root, 'icon.png')));
   assert.equal(source.width, 1024, 'Source icon must be 1024px');
   assertOrbImage(source, 'icon.png');
@@ -274,7 +274,8 @@ function verifyIcons({ root = path.resolve(__dirname, '..'), packaged = false, b
     const packagedTray = fs.readFileSync(path.join(dist, 'win-unpacked/resources/app.asar.unpacked/assets/icons/tray.ico'));
     assert.ok(packagedTray.equals(trayBytes), 'Packaged native tray asset must match the verified source');
     const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
-    const candidates = [path.join(dist, 'win-unpacked/Olanga.exe'), path.join(dist, 'Olanga-Setup-' + version + '.exe')];
+    const candidates = [path.join(dist, 'win-unpacked/Olanga.exe')];
+    if (!unpackedOnly) candidates.push(path.join(dist, 'Olanga-Setup-' + version + '.exe'));
     const unpackedUninstaller = path.join(dist, 'win-unpacked/Uninstall Olanga.exe');
     if (fs.existsSync(unpackedUninstaller)) candidates.push(unpackedUninstaller);
     if (uninstaller) candidates.push(path.resolve(root, uninstaller));

@@ -123,21 +123,33 @@ app.whenReady().then(async () => {
         await context.audioWorklet.addModule('tests/fixtures/failed-audio-worklet.js');
         const processor = new AudioWorkletNode(context, 'olanga-fixture-failure');
         let timer;
-        const failure = new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('The offline processor error did not arrive')), 5000);
+        // Some Electron builds replace the thrown message with a generic
+        // process() error. Prove the precise throw site via its own port.
+        const entered = new Promise(resolve => { processor.port.onmessage = event => resolve(event.data); });
+        const failure = new Promise(resolve => {
           processor.onprocessorerror = event => resolve({ type: event.type, constructor: event.constructor.name,
-            message: event.message, trusted: event.isTrusted });
+            message: event.message, trusted: event.isTrusted, fromFixture: event.target === processor });
+        });
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Missing native exception or processor marker')), 5000);
         });
         processor.connect(context.destination);
         try {
-          const [, observed] = await Promise.all([context.startRendering(), failure]);
+          const [, observed, marker] = await Promise.race([Promise.all([context.startRendering(), failure, entered]), timeout]);
           voiceFixture.processorErrorEventType = observed.type;
-          return observed;
-        } finally { clearTimeout(timer); processor.onprocessorerror = null; processor.disconnect(); }
+          return { ...observed, marker };
+        } finally {
+          clearTimeout(timer);
+          processor.port.onmessage = null;
+          processor.onprocessorerror = null;
+          processor.disconnect();
+        }
       });
       assert.equal(state.constructor, 'ErrorEvent'); assert.equal(state.trusted, true);
       assert.equal(typeof state.type, 'string'); assert(state.type.length > 0);
-      assert.match(state.message, /Expected offline voice fixture failure/);
+      assert.equal(state.fromFixture, true);
+      assert.equal(state.marker, 'olanga:fixture:before-throw');
+      assert.ok(state.message, 'The native processor failure should include a diagnostic');
       report.nativeProcessorError = state;
     });
     await check('Injected native worklet failure stops Live, replaces recognition and keeps capture usable', async () => {

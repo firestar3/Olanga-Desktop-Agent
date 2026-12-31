@@ -7,6 +7,13 @@ contextBridge.exposeInMainWorld('olangaSideLight', {
   ready: () => send('ready'),
   refreshPointer: () => send('pointer'),
   toggleMenu: () => send('toggle'),
+  compose: () => send('compose'),
+  sendReply: (id, text) => {
+    if (Number.isSafeInteger(id) && typeof text === 'string' && text.length <= 1000) send('reply-send', { id, text });
+  },
+  stopReply: id => { if (Number.isSafeInteger(id) && id > 0) send('reply-stop', { id }); },
+  dismissReply: (id) => send('reply-dismiss', { id }),
+  openReply: (id) => send('reply-open', { id }),
   closeMenu: () => send('close'),
   hideLight: (duration) => {
     if (duration === '5-seconds' || duration === '1-hour') send('hide', { duration });

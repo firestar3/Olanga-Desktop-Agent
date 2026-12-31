@@ -6,20 +6,31 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const readline = require('node:readline');
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'build', 'qa');
 const command = 'Open Spotify and raise the volume to 75%';
 const compareGrammar = process.argv.includes('--compare-grammar');
 const reportName = compareGrammar ? 'offline-speech-grammar-comparison' : 'offline-speech-smoke';
-const examples = compareGrammar ? [command,
-  'Launch Notepad and set the volume to 23 percent',
-  'Pause the music',
-  'Resume playback and lower the volume to forty two percent',
-  'Set a timer for seven minutes',
-  'Open calculator then start a timer for ninety seconds',
-  'Next track and open Firefox',
-  'What is the weather in Seattle tomorrow?'
-] : [command];
+// Keep the expected plans independent from the parser being exercised.
+const openSpotify = [command, ['[open_app: spotify]', '[volume_set: 75]']];
+const examples = compareGrammar ? [
+  openSpotify,
+  ['Play Spotify and raise the volume to seventy five percent', ['[media_play]', '[volume_set: 75]']],
+  ['Launch Notepad and set the volume to 23 percent', ['[open_app: notepad]', '[volume_set: 23]']],
+  ['Pause the music', ['[media_pause]']],
+  ['Resume playback and lower the volume to forty two percent', ['[media_play]', '[volume_set: 42]']],
+  ['Set a timer for seven minutes', ['[set_timer: 420, timer]']],
+  ['Open calculator then start a timer for ninety seconds', ['[open_app: calculator]', '[set_timer: 90, timer]']],
+  ['Next track and open Firefox', ['[media_next]', '[open_app: firefox]']],
+  ['Open the Warriors box score on ESPN in Chrome', ['[open_box_score: gs, chrome, latest]']],
+  ['Mark the second one done', { selection: 'the second one', operation: 'COMPLETE_TASK' }],
+  ['Do not mark the second one done', null],
+  ['What is the weather in Seattle tomorrow?', null],
+  ['Open Chrome and find the Warriors box score on ESPN', ['[open_box_score: gs, chrome, latest]']],
+  ['How much time is left on my kitchen timer', ['[change_timer: check, 0, kitchen]']],
+  ['Do not pause my kitchen timer', null]
+] : [openSpotify];
 fs.mkdirSync(output, { recursive: true });
 app.disableHardwareAcceleration();
 app.setPath('userData', fs.mkdtempSync(path.join(output, 'offline-speech-profile-')));
@@ -30,22 +41,60 @@ let browser;
 function check(name, passed, detail) {
   report.checks.push({ name, passed: !!passed, ...(detail === undefined ? {} : { detail }) });
 }
-async function makeWav(text, index) {
-  const filename = path.join(output, compareGrammar ? `offline-command-fixture-${index}.wav` : 'offline-speech-fixture.wav');
-  const quote = value => "'" + value.replace(/'/g, "''") + "'";
-  const script = `$ErrorActionPreference = 'Stop'\nAdd-Type -AssemblyName System.Speech\n$offlineFixtureVoice = New-Object System.Speech.Synthesis.SpeechSynthesizer\ntry { $offlineFixtureVoice.SetOutputToWaveFile(${quote(filename)}); $offlineFixtureVoice.Speak(${quote(text)}) } finally { $offlineFixtureVoice.Dispose() }`;
+async function makeFixtures() {
+  const started = performance.now();
+  const prompts = examples.map(([text], index) => ({
+    text, filename: path.join(output, compareGrammar ? `offline-command-fixture-${index}.wav` : 'offline-speech-fixture.wav')
+  }));
+  // Load System.Speech once. Each phrase still gets a fresh synthesizer and
+  // an independent 15-second deadline. Send paths and phrases only as data.
+  const script = `$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+while ($null -ne ($line = [Console]::ReadLine())) {
+    $item = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)))
+    $offlineFixtureVoice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    try {
+        $offlineFixtureVoice.SetOutputToWaveFile($item.filename)
+        $offlineFixtureVoice.Speak($item.text)
+    } finally { $offlineFixtureVoice.Dispose() }
+    [Console]::WriteLine('ready')
+}`;
   const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   await new Promise((resolve, reject) => {
-    const child = spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+    let outputCount = 0;
     let error = '';
-    child.stderr.on('data', chunk => { error += chunk.toString(); });
-    const timer = setTimeout(() => { child.kill(); reject(new Error('WAV generation timed out.')); }, 15000);
-    child.once('error', reason => { clearTimeout(timer); reject(reason); });
-    child.once('exit', code => { clearTimeout(timer); if (code === 0) resolve(); else reject(new Error(`WAV generation failed (${code}): ${error.slice(0, 300)}`)); });
+    const timer = setTimeout(() => fail(new Error('WAV generation timed out.')), 15000);
+    function fail(reason) {
+      clearTimeout(timer);
+      child.kill();
+      reject(reason);
+    }
+    child.once('error', fail);
+    child.stdout.once('error', fail);
+    child.stdin.once('error', fail);
+    child.stderr.on('data', chunk => { if (error.length < 300) error += chunk.toString(); });
+    const progress = readline.createInterface({ input: child.stdout });
+    progress.on('line', line => {
+      if (line !== 'ready' || outputCount >= prompts.length) return fail(new Error('Unexpected speech fixture response.'));
+      outputCount++;
+      timer.refresh();
+    });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (code === 0 && outputCount === prompts.length) resolve();
+      else reject(new Error(`WAV generation failed (${code}, ${outputCount}/${prompts.length}): ${error.slice(0, 300)}`));
+    });
+    child.stdin.end(prompts.map(item => Buffer.from(JSON.stringify(item)).toString('base64')).join('\n') + '\n');
   });
-  report.fixture = { path: filename, bytes: fs.statSync(filename).size, source: 'Windows System.Speech.Synthesis; no microphone' };
-  (report.fixtures ||= []).push({ command: text, ...report.fixture });
-  return fs.readFileSync(filename).toString('base64');
+  report.generationMs = performance.now() - started;
+  return prompts.map(({ text, filename }, index) => {
+    const wav = fs.readFileSync(filename);
+    report.fixture = { path: filename, bytes: wav.length, source: 'Windows System.Speech.Synthesis; no microphone' };
+    (report.fixtures ||= []).push({ command: text, ...report.fixture });
+    return { command: text, audio: wav.toString('base64'), expectedActions: examples[index][1] };
+  });
 }
 
 app.whenReady().then(async () => {
@@ -60,12 +109,11 @@ app.whenReady().then(async () => {
       const headers = new Headers(response.headers); headers.set('Access-Control-Allow-Origin', '*');
       return new Response(response.body, { status: response.status, headers });
     });
-    const fixtures = [];
-    for (const [index, text] of examples.entries()) fixtures.push({ command: text, audio: await makeWav(text, index),
-      expectedActions: require('../shared/fast-intents').parse(text)?.map(action => action.command.toLowerCase()) || null });
+    const fixtures = await makeFixtures();
     const filename = path.join(output, 'offline-speech-smoke.html');
+    require('../scripts/build-speech-runtime')();
     const script = relative => `<script src="${pathToFileURL(path.join(root, relative)).href}"></script>`;
-    fs.writeFileSync(filename, `<!doctype html><title>Offline speech verification</title><script>let voskModel = null; let isVoskReady = false;</script>${script('node_modules/vosk-browser/dist/vosk.js')}${script('shared/fast-intents.js')}${script('js/voice.js')}${script('js/offline-speech.js')}`);
+    fs.writeFileSync(filename, `<!doctype html><title>Offline speech verification</title><script>let voskModel = null; let isVoskReady = false;</script>${script('build/speech/vosk.js')}${script('shared/nba.js')}${script('shared/browser-actions.js')}${script('shared/task-dates.js')}${script('shared/fast-intents.js')}${script('js/voice.js')}${script('js/offline-speech.js')}`);
     browser = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
     browser.webContents.on('console-message', (event, ...legacy) => {
       const message = event?.message || legacy[1];
@@ -82,12 +130,20 @@ app.whenReady().then(async () => {
       let modelLoadMs;
       if (${compareGrammar}) { const started = performance.now(); await initVosk(); modelLoadMs = performance.now() - started; }
       for (const [index, fixture] of fixtures.entries()) {
-        const variants = ${compareGrammar} ? [{mode:'general'}, {mode:'commands'}] : [{mode:'general',temperature:'cold'}, {mode:'general',temperature:'warm'}];
+        const variants = ${compareGrammar}
+          ? [{mode:'general'}, {mode:'commands'}]
+          : [{mode:'commands',temperature:'cold'}, {mode:'commands',temperature:'warm'}, {mode:'general',temperature:'warm'}];
         for (const variant of variants) {
           const started = performance.now();
           const transcript = await window.OlangaOfflineSpeech.transcribe(blobs[index], {mode:variant.mode});
-          runs.push({ ...variant, command: fixture.command, expectedActions: fixture.expectedActions, transcript, elapsedMs: performance.now() - started,
-            actions: OlangaIntents.parse(transcript)?.map(action => action.command.toLowerCase()) || null,
+          const elapsedMs = performance.now() - started;
+          // General dictation can suggest a correction for review. The app
+          // never executes that suggestion as if the user had spoken it.
+          const correction = variant.mode === 'general' && !${compareGrammar}
+            ? OlangaIntents.suggestDictationCorrection(transcript) : null;
+          runs.push({ ...variant, command: fixture.command, expectedActions: fixture.expectedActions, transcript, elapsedMs,
+            correction, correctionActions: correction && OlangaIntents.parse(correction)?.map(action => action.command.toLowerCase()),
+            actions: OlangaIntents.parse(transcript)?.map(action => action.command.toLowerCase()) || OlangaIntents.taskDates.followUp(transcript),
             status: window.OlangaOfflineSpeech.getStatus(), nativeRecognizerCount: voskModel.recognizers.size });
         }
       }
@@ -108,9 +164,15 @@ app.whenReady().then(async () => {
           meanMs: runs.reduce((sum, run) => sum + run.elapsedMs, 0) / runs.length,
           outOfScope: result.runs.filter(run => run.mode === mode && !run.expectedActions).map(run => ({ transcript: run.transcript, actions: run.actions })) };
       });
-      check('Command grammar preserves every held-out command and rejects out-of-scope actions', result.runs.filter(run => run.mode === 'commands').every(run => run.actionsMatch), report.comparison);
+      check('Command grammar preserves the requested plans and rejects non-commands', result.runs.filter(run => run.mode === 'commands').every(run => run.actionsMatch), report.comparison);
     } else {
-      check('Exact Spotify and 75 percent actions survive recognition', result.runs.every(run => run.actionsMatch), result.runs.map(run => ({ temperature: run.temperature, transcript: run.transcript, actions: run.actions })));
+      const commands = result.runs.filter(run => run.mode === 'commands');
+      const original = result.runs.find(run => run.mode === 'general');
+      check('Cold and warm commands produce both exact Spotify and 75 percent actions',
+        commands.length === 2 && commands.every(run => run.actionsMatch), commands);
+      check('Dictation preserves the original or offers the exact correction for review without a raw action',
+        original?.actionsMatch || (original?.actions === null && original.correction === command &&
+          JSON.stringify(original.correctionActions) === JSON.stringify(original.expectedActions)), original);
     }
     check('Recognizers are removed after both recordings and cancellation', result.nativeRecognizerCount === 0 && result.runs.every(run => run.nativeRecognizerCount === 0));
     check('All audio decoding contexts are closed', result.decoderStates.every(state => state === 'closed'));

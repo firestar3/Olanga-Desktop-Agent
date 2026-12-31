@@ -1746,25 +1746,29 @@ input:checked + .slider:before {
   position: absolute;
   top: 0;
   left: 0;
-  width: 140vmax;
-  height: 140vmax;
+  /* The furthest dot is 21vmax from center. Keep the motion and offsets
+     while painting each gradient in a 4px tile. The extra 4px leaves an
+     exact 56vmax positioning area after CSS subtracts the tile size. */
+  width: calc(56vmax + 4px);
+  height: calc(56vmax + 4px);
   transform: translate(-50%, -50%);
   opacity: 0;
   pointer-events: none;
-  background-image:
-    radial-gradient(2px 2px at 50% 50%, #fff, transparent),
-    radial-gradient(2px 2px at 42% 48%, #a29bfe, transparent),
-    radial-gradient(2px 2px at 58% 52%, #00cec9, transparent),
-    radial-gradient(1.5px 1.5px at 46% 58%, #fff, transparent),
-    radial-gradient(2px 2px at 55% 42%, #a29bfe, transparent),
-    radial-gradient(1.5px 1.5px at 38% 54%, #00cec9, transparent),
-    radial-gradient(2px 2px at 62% 46%, #fff, transparent),
-    radial-gradient(2px 2px at 48% 38%, #a29bfe, transparent),
-    radial-gradient(1.5px 1.5px at 52% 62%, #fff, transparent),
-    radial-gradient(2px 2px at 35% 45%, #00cec9, transparent),
-    radial-gradient(2px 2px at 65% 55%, #a29bfe, transparent),
-    radial-gradient(1.5px 1.5px at 44% 40%, #fff, transparent);
-  background-size: 100% 100%;
+  background:
+    radial-gradient(circle 2px, #fff, transparent) 50% 50%,
+    radial-gradient(circle 2px, #a29bfe, transparent) 30% 45%,
+    radial-gradient(circle 2px, #00cec9, transparent) 70% 55%,
+    radial-gradient(circle 1.5px, #fff, transparent) 40% 70%,
+    radial-gradient(circle 2px, #a29bfe, transparent) 62.5% 30%,
+    radial-gradient(circle 1.5px, #00cec9, transparent) 20% 60%,
+    radial-gradient(circle 2px, #fff, transparent) 80% 40%,
+    radial-gradient(circle 2px, #a29bfe, transparent) 45% 20%,
+    radial-gradient(circle 1.5px, #fff, transparent) 55% 80%,
+    radial-gradient(circle 2px, #00cec9, transparent) 12.5% 37.5%,
+    radial-gradient(circle 2px, #a29bfe, transparent) 87.5% 62.5%,
+    radial-gradient(circle 1.5px, #fff, transparent) 35% 25%;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
   filter: blur(0.2px);
 }
 
@@ -1814,7 +1818,9 @@ input:checked + .slider:before {
   width: 100%;
   height: 100%;
   min-height: 100vh;
-  overflow: visible;
+  /* Decorative rings extend far beyond the form. Don't let a focus
+     change scroll the whole setup screen into that empty space. */
+  overflow: clip;
 }
 
 .setup-logo {
@@ -1987,12 +1993,12 @@ input:checked + .slider:before {
 }
 
 .setup-input::placeholder {
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
 
 .setup-hint {
   font-size: 12px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   margin-top: 10px;
   margin-bottom: 24px;
 }
@@ -2042,6 +2048,25 @@ input:checked + .slider:before {
 
 .setup-btn:active {
   transform: scale(0.98);
+}
+
+#nvidiaKeyInput + .setup-btn { margin-top: 14px; }
+
+.setup-local-btn {
+  margin-top: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  border: 1px solid rgba(var(--accent-light-rgb), 0.65);
+}
+
+.setup-local-btn:hover {
+  background: rgba(var(--accent-rgb), 0.16);
+  border-color: var(--accent-light);
+}
+
+.setup-btn:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 3px;
 }
 
 @keyframes setup-orb-float {
@@ -2467,6 +2492,25 @@ input:checked + .slider:before {
   }
 }
 
+/* Keep every setup control reachable in short or stacked windows. */
+@media (max-width: 768px), (max-height: 700px) {
+  #setupScreen:not(.setup-intro-replay) {
+    align-items: flex-start;
+    overflow-y: auto;
+  }
+  #setupScreen:not(.setup-intro-replay) .setup-container {
+    height: auto;
+    padding-block: 44px 28px;
+  }
+}
+
+@media (max-height: 630px) {
+  #setupScreen:not(.setup-intro-replay) .setup-container { padding-block: 36px 16px; }
+  .setup-subtitle { margin-bottom: 18px; }
+  .setup-hint { margin-bottom: 12px; }
+  .setup-input { padding-block: 11px; }
+}
+
 @media (max-width: 768px) {
   .setup-container {
     flex-direction: column;
@@ -2523,13 +2567,16 @@ input:checked + .slider:before {
    MAIN SCREEN
    ============================================ */
 
+/* Keep the draggable Windows title bar outside Home's scroll area. */
+#mainScreen { padding-top: 36px; }
+
 .assistant-container {
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 80px 40px 24px;
+  padding: 44px 40px 24px;
   position: relative;
 }
 
@@ -2605,7 +2652,7 @@ body.app-visuals-paused *::after {
   background: var(--accent);
   filter: blur(60px);
   opacity: 0.2;
-  transition: all 0.8s ease;
+  transition: background-color .8s ease, opacity .8s ease, filter .8s ease;
 }
 
 .orb-rings {
@@ -2633,8 +2680,12 @@ body.app-visuals-paused *::after {
     0 0 60px var(--accent-glow),
     0 0 120px rgba(var(--accent-rgb), 0.15),
     inset 0 0 30px rgba(255,255,255,0.08);
-  transition: all 0.8s ease;
-  animation: orb-idle-float 5s ease-in-out infinite;
+  /* A layout breakpoint resizes the parent immediately. Interpolating
+     width and height here would squash the orb and cover the title. */
+  flex: none;
+  transition: box-shadow .8s ease;
+  /* Settle at identity between commands so an untouched Home screen sleeps. */
+  animation: orb-idle-float 5s ease-in-out 2;
   overflow: hidden;
 }
 
@@ -2679,7 +2730,8 @@ body.app-visuals-paused *::after {
   height: 4px;
   background: var(--accent-light);
   border-radius: 2px;
-  transition: height 0.1s ease;
+  transform-origin: center bottom;
+  transition: transform 0.1s ease;
 }
 
 /* ============================================
@@ -2688,7 +2740,7 @@ body.app-visuals-paused *::after {
 
 /* Idle / Passive Listening */
 body.state-idle .orb {
-  animation: orb-idle-float 5s ease-in-out infinite;
+  animation: orb-idle-float 5s ease-in-out 2;
 }
 
 /* Wake word detected - Active Listening */
@@ -2723,6 +2775,12 @@ body.state-listening .wave-bar {
   background: var(--listening);
 }
 
+/* Reflect actual input when available. The fallback animation is for speech
+   sources that don't expose samples. Never animate flex layout every frame. */
+body.state-listening .wave-bars.wave-sampled .wave-bar {
+  animation: none;
+}
+
 body.state-listening .wave-bar:nth-child(1) { animation-delay: 0s; }
 body.state-listening .wave-bar:nth-child(2) { animation-delay: 0.07s; }
 body.state-listening .wave-bar:nth-child(3) { animation-delay: 0.14s; }
@@ -2748,8 +2806,8 @@ body.state-listening #orbCanvas {
 }
 
 @keyframes wave-bounce {
-  0% { height: 4px; }
-  100% { height: 24px; }
+  0% { transform: scaleY(1); }
+  100% { transform: scaleY(6); }
 }
 
 /* Thinking */
@@ -2838,8 +2896,8 @@ body.state-speaking #orbCanvas {
 }
 
 @keyframes wave-speak {
-  0% { height: 6px; }
-  100% { height: 20px; }
+  0% { transform: scaleY(1.5); }
+  100% { transform: scaleY(5); }
 }
 
 /* ============================================
@@ -2924,6 +2982,7 @@ body.state-speaking #orbCanvas {
 .transcript-ai .transcript-label { color: var(--speaking); }
 
 .transcript-text {
+  overflow-wrap: anywhere;
   font-size: 18px;
   color: var(--text-primary);
   line-height: 1.5;
@@ -2990,7 +3049,7 @@ body.state-speaking #orbCanvas {
 }
 
 .text-command-wrapper input::placeholder {
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
 
 .text-command-wrapper button {
@@ -3012,6 +3071,15 @@ body.state-speaking #orbCanvas {
   color: white;
   transform: scale(1.05);
 }
+
+.text-command-wrapper #manualTalkBtn {
+  flex: 0 0 auto; width: 74px; margin-right: 5px; padding: 0 12px;
+  font: 600 13px var(--font); color: var(--text-primary);
+  border-radius: 18px; background: rgba(var(--accent-rgb), .18);
+}
+.text-command-wrapper #manualTalkBtn[hidden] { display: none; }
+.text-command-wrapper #manualTalkBtn:not(:disabled):hover { background: rgba(var(--accent-rgb), .32); transform: none; }
+.text-command-wrapper #manualTalkBtn:disabled { opacity: .6; cursor: default; transform: none; }
 
 /* ============================================
    MIC & TTS TOGGLE BUTTONS
@@ -3372,21 +3440,6 @@ input:checked + .slider:before {
   letter-spacing: 1px;
 }
 
-.tasks-clear-btn {
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 4px;
-  transition: color 0.2s;
-}
-
-.tasks-clear-btn:hover {
-  color: var(--danger);
-}
-
 .tasks-list {
   flex: 1;
   overflow-y: auto;
@@ -3459,7 +3512,8 @@ input:checked + .slider:before {
   transition: opacity 0.2s, color 0.2s;
 }
 
-.task-item:hover .task-delete-btn {
+.task-item:hover .task-delete-btn,
+.task-item:focus-within .task-delete-btn {
   opacity: 1;
 }
 
@@ -3494,9 +3548,11 @@ input:checked + .slider:before {
   font-family: inherit;
 }
 
+#timerInput::placeholder,
 #taskInput::placeholder {
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-size: 12px;
+}
 }
 
 #addTaskBtn {
@@ -3565,18 +3621,41 @@ input:checked + .slider:before {
   color: var(--text-secondary);
 }
 
+.tasks-clear-btn,
 .timers-clear-btn {
+  padding: 3px 6px;
   background: transparent;
   border: none;
-  font-size: 11px;
-  color: var(--text-dim);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
   cursor: pointer;
   transition: color 0.2s ease;
   font-weight: 500;
 }
 
-.timers-clear-btn:hover {
+.tasks-clear-btn:enabled:hover,
+.timers-clear-btn:enabled:hover {
   color: var(--danger);
+}
+
+.tasks-clear-btn:disabled,
+.timers-clear-btn:disabled {
+  cursor: default;
+  color: var(--text-dim);
+}
+
+.widget-notice,
+#tasksSaveStatus {
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 0 12px 10px;
+  margin: 0;
+}
+
+#timerInput[aria-invalid="true"] {
+  border-color: var(--danger);
 }
 
 .timers-list {
@@ -3609,8 +3688,8 @@ input:checked + .slider:before {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  transition: all 0.2s ease;
+  gap: 6px;
+  transition: background 0.2s ease;
 }
 
 .timer-card:hover {
@@ -3625,6 +3704,19 @@ input:checked + .slider:before {
   min-width: 0;
 }
 
+.timer-caption {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.timer-status {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-light);
+}
+
 .timer-label {
   font-size: 11px;
   font-weight: 600;
@@ -3637,13 +3729,18 @@ input:checked + .slider:before {
 }
 
 .timer-time {
+  white-space: nowrap;
   font-size: 18px;
   font-weight: 700;
   color: var(--text-primary);
   font-family: monospace;
 }
 
+.timer-resume-btn,
 .timer-btn-close {
+  width: 28px;
+  height: 28px;
+  flex: none;
   background: transparent;
   border: none;
   color: var(--text-dim);
@@ -3652,8 +3749,25 @@ input:checked + .slider:before {
   align-items: center;
   justify-content: center;
   padding: 4px;
-  border-radius: 50%;
-  transition: all 0.2s ease;
+  border-radius: 7px;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+
+.timer-resume-btn {
+  color: var(--accent-light);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.timer-card button:focus-visible,
+.task-item :focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 1px;
+}
+
+.timer-resume-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
 }
 
 .timer-btn-close:hover {
@@ -3680,7 +3794,7 @@ input:checked + .slider:before {
 .timers-empty {
   padding: 30px 16px;
   text-align: center;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-size: 13px;
   font-style: italic;
 }
@@ -3773,20 +3887,6 @@ input:checked + .slider:before {
   color: var(--text-secondary);
 }
 
-.tasks-clear-btn {
-  background: transparent;
-  border: none;
-  font-size: 11px;
-  color: var(--text-dim);
-  cursor: pointer;
-  transition: color 0.2s ease;
-  font-weight: 500;
-}
-
-.tasks-clear-btn:hover {
-  color: var(--danger);
-}
-
 .tasks-list {
   flex: 1;
   overflow-y: auto;
@@ -3849,7 +3949,8 @@ input:checked + .slider:before {
 }
 
 .task-due {
-  font-size: 10px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
   color: var(--accent-light);
   font-weight: 500;
 }
@@ -3876,7 +3977,7 @@ input:checked + .slider:before {
 .tasks-empty {
   padding: 30px 16px;
   text-align: center;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-size: 13px;
   font-style: italic;
 }
@@ -4162,6 +4263,41 @@ input:checked + .slider:before {
   min-height: 90px;
 }
 
+/* Leave room for the transcript checks and actions in a short window.
+   Use an initial height so the text area can still be resized manually. */
+@media (max-height: 530px) {
+  .workspace-dialog:has(.dictation-tools) {
+    padding-block: 12px;
+  }
+
+  .workspace-dialog:has(.dictation-tools) textarea {
+    height: clamp(90px, 23vh, 118px);
+    margin-bottom: 8px;
+  }
+}
+
+.workspace-dialog .dictation-tools {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.workspace-dialog .dictation-tools button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.workspace-dialog .dictation-correction {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
 .workspace-dialog form > label {
   font-size: 12px;
   color: var(--text-secondary);
@@ -4350,7 +4486,6 @@ input:checked + .slider:before {
 .workbench-dialog nav { display: flex; gap: 8px; margin: 12px 0; }
 .workbench-dialog nav [aria-pressed="true"] { color: var(--accent-light); border-color: var(--accent); }
 .workbench-dialog fieldset { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px; }
-.setup-local-btn { margin-top: 10px; background: transparent; border: 1px solid #736082; }
 
 /* Small appearance choices reuse the same surfaces, spacing and typography. */
 :root[data-accent="blue"] {
@@ -4466,7 +4601,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible {
   #notepadScreen .notepad-ai-header { gap: 8px; flex-wrap: wrap; }
 }
 @media (max-width: 760px), (max-height: 760px) {
-  #mainScreen .assistant-container { padding: 48px 24px 18px; overflow-y: auto; }
+  #mainScreen .assistant-container { padding: 12px 24px 18px; overflow-y: auto; }
   #mainScreen .assistant-container > :not(.transcript-area) { flex-shrink: 0; }
   #mainScreen .top-bar { margin-bottom: 8px; gap: 10px; flex-wrap: wrap; }
   #mainScreen .clock-display { font-size: 20px; padding: 6px 16px; }
@@ -4481,6 +4616,25 @@ button:focus-visible, a:focus-visible, summary:focus-visible {
   #mainScreen .text-command-wrapper { margin-top: 12px; }
   #mainScreen .bottom-controls-row { margin-top: 12px; }
   #mainScreen .mic-toggle-btn { width: 48px; height: 48px; }
+}
+@media (min-width: 1001px) {
+  /* Leave the navigation and the input accessible even with a full list
+     and a long answer. Showing a game or music never resizes the reply. */
+  #mainScreen {
+    --home-list-width: clamp(232px, 25vw - 20px, 280px);
+    --home-center: calc(100vw - 200px - 2 * var(--home-list-width));
+    --home-task-height: clamp(164px, 50vh - 185px, 350px);
+  }
+  #mainScreen .timers-card-wrapper {
+    position: fixed; left: 82px; width: var(--home-list-width);
+    max-height: min(350px, 100vh - 190px);
+  }
+  #mainScreen .tasks-container {
+    position: fixed; right: 24px; max-height: var(--home-task-height);
+  }
+  #mainScreen .hint { max-width: var(--home-center); }
+  #mainScreen .text-command-wrapper { max-width: min(400px, var(--home-center)); }
+  #mainScreen .transcript-area { max-width: min(800px, var(--home-center)); padding-inline: 0; }
 }
 @media (max-width: 1000px) {
   #mainScreen .assistant-container { overflow-y: auto; }
@@ -4501,7 +4655,101 @@ body.has-request-result #mainScreen .orb-container { width: 128px; height: 128px
 body.has-request-result #mainScreen .orb { width: 96px; height: 96px; }
 body.has-request-result #mainScreen .orb-glow { width: 128px; height: 128px; }
 body.has-request-result #mainScreen .assistant-name { font-size: 30px; margin-bottom: 8px; }
-body.has-request-result #mainScreen .transcript-area { flex: 0 0 auto; min-height: 180px; max-height: max(180px, 35vh); padding-bottom: 8px; }
+body.has-request-result #mainScreen .hint.hidden { display: none; }
+.reply-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+#replyDetails {
+  background: none;
+  border: 0;
+  padding: 4px;
+  margin: -4px;
+  color: var(--text-secondary);
+  font: 500 12px/1.3 var(--font);
+  cursor: pointer;
+  border-radius: 4px;
+}
+#replyDetails:hover { color: var(--text-primary); text-decoration: underline; }
+#replyDetails:focus-visible { outline: 2px solid var(--accent-light); }
+#transcriptArea.has-details:not(.viewing-details) > .transcript-ai { margin-bottom: var(--answer-space, 0px); }
+#transcriptArea.viewing-details { scroll-padding-top: 50px; }
+#transcriptArea.has-details:not(.viewing-details) > :is(.workbench-task-card, .activity-peek),
+#transcriptArea.viewing-details:has(> .transcript-ai:not(.hidden)) > .transcript-user,
+#transcriptArea.viewing-details #aiText { display: none; }
+#transcriptArea.viewing-details > .transcript-ai:not(.hidden) {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--bg-secondary);
+  padding-block: 8px;
+}
+#transcriptArea.viewing-details :is(.workbench-task-card, .activity-peek) { margin-top: 0; }
+body.has-request-result #mainScreen .transcript-area {
+  flex: 1 1 auto; min-height: 168px; max-height: none; padding-bottom: 8px;
+  gap: 10px; overflow-anchor: none;
+}
+body.has-request-result #mainScreen :is(.transcript-user, .transcript-ai) {
+  padding: 12px 16px;
+}
+@media (max-height: 820px), (max-width: 760px) {
+  body.has-request-result #mainScreen .transcript-area { gap: 8px; }
+  body.has-request-result #mainScreen :is(.transcript-user, .transcript-ai) { padding: 10px 14px; }
+  body.has-request-result #mainScreen .transcript-text { font-size: 16px; line-height: 1.4; }
+  body.has-request-result #mainScreen .transcript-label { margin-bottom: 2px; }
+  body.has-request-result #mainScreen .hint { font-size: 13px; line-height: 1.4; padding: 6px 10px; }
+}
+@media (max-width: 460px) {
+  #mainScreen .top-bar { flex-wrap: nowrap; }
+  #mainScreen .clock-date-wrapper { min-width: 0; }
+  #mainScreen .date-display { padding-inline: 6px; }
+}
+@media (max-height: 650px), (max-height: 730px) and (min-width: 761px) {
+  body #mainScreen .orb-container { width: 88px; height: 88px; margin-bottom: 4px; }
+  body #mainScreen .orb-glow { width: 88px; height: 88px; }
+  body #mainScreen .orb { width: 72px; height: 72px; }
+  body #mainScreen .assistant-name { margin-bottom: 4px; font-size: 26px; }
+}
+@media (max-height: 680px) {
+  body.has-request-result #mainScreen .orb-container { width: 52px; height: 52px; margin-bottom: 4px; }
+  body.has-request-result #mainScreen .orb { width: 48px; height: 48px; }
+  body.has-request-result #mainScreen .orb-glow { width: 52px; height: 52px; }
+  body.has-request-result #mainScreen .assistant-name { margin-bottom: 4px; font-size: 22px; }
+  body.has-request-result #mainScreen .transcript-area { min-height: 132px; }
+  #mainScreen .transcript-text { font-size: 16px; }
+}
+/* Keep live revisions in a scrollable area so Review stays under the pointer. */
+@media (max-width: 1000px), (max-height: 760px) {
+  body.state-listening #mainScreen .orb-container { margin-bottom: 14px; }
+  body.state-listening #mainScreen .transcript-area {
+    flex: 0 0 clamp(100px, calc(100vh - 440px), 180px);
+    min-height: 0; max-height: none; padding-bottom: 8px;
+  }
+  body.state-listening #mainScreen .transcript-user { padding: 10px 14px; }
+  body.state-listening #mainScreen .transcript-text { font-size: 16px; line-height: 1.4; }
+  body.state-listening #mainScreen .hint { padding: 6px 10px; }
+  #mainScreen .text-command-wrapper input:placeholder-shown { text-overflow: ellipsis; }
+}
+@media (min-width: 761px) and (min-height: 761px) and (max-height: 860px) {
+  body.state-listening #mainScreen .orb-container { width: 128px; height: 128px; margin-bottom: 14px; }
+  body.state-listening #mainScreen .orb { width: 96px; height: 96px; }
+  body.state-listening #mainScreen .orb-glow { width: 128px; height: 128px; }
+}
+@media (max-height: 550px) {
+  body.state-listening #mainScreen .assistant-container { padding-top: 6px; }
+  body.state-listening #mainScreen .top-bar { margin-bottom: 4px; }
+  body.state-listening #mainScreen .hint { font-size: 12px; line-height: 1.35; padding: 4px 8px; }
+  body.state-listening #mainScreen .text-command-wrapper { margin-top: 8px; }
+  body.state-listening #mainScreen .orb-container { width: 52px; height: 52px; margin-bottom: 12px; }
+  body.state-listening #mainScreen .orb { width: 48px; height: 48px; }
+  body.state-listening #mainScreen .orb-glow { width: 52px; height: 52px; }
+  body.state-listening #mainScreen .assistant-name { margin-bottom: 4px; font-size: 22px; }
+}
+@media (max-width: 370px) {
+  body #mainScreen .clock-display { font-size: 16px; padding-inline: 8px; white-space: nowrap; }
+  body #mainScreen .date-display { font-size: 10px; }
+  body #mainScreen .text-command-wrapper input { padding-inline: 8px; }
+}
 .workbench-task-card { overflow-wrap: anywhere; }
 .memory-insight { width: 100%; padding: 12px 16px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .memory-insight[hidden] { display: none; }

@@ -247,6 +247,22 @@ app.whenReady().then(async () => {
     phase('hidden renderer reinitialization');
     await waitFor(() => evaluate(() => !!orbCanvasCtx && !window.OlangaVisibility.isVisible()), 'Reload did not reinitialize hidden renderer');
     await evaluate(() => { isMicMuted = true; isTtsMuted = true; showMainScreen({ voice: false }); });
+    // A background navigation must keep audio schedulable without restarting
+    // animation or drawing an invisible timer every frame.
+    assert.equal(main.webContents.getBackgroundThrottling(), false);
+    await evaluate(() => {
+      window.orbDraws = 0;
+      const clear = orbCanvasCtx.clearRect.bind(orbCanvasCtx);
+      orbCanvasCtx.clearRect = (...args) => { orbDraws++; clear(...args); };
+      setState(State.LISTENING);
+    });
+    await pause(250);
+    assert.deepEqual(await evaluate(() => ({
+      hidden: !OlangaVisibility.isVisible(), paused: document.body.classList.contains('app-visuals-paused'),
+      drawing: animationFrameId !== null, draws: orbDraws
+    })), { hidden: true, paused: true, drawing: false, draws: 0 });
+    await evaluate(() => setState(State.IDLE));
+    report.checks.push('a hidden reload keeps speech available with animation and canvas drawing paused');
     report.checks.push('background reload preserves minimized and hidden native windows');
     if (process.argv.includes('--compare-opaque')) {
       phase('opaque surface comparison');

@@ -13,6 +13,21 @@ test('a complete portable backup validates all six independent collections', () 
   assert.deepEqual(Backup.validate(JSON.stringify(backup), options), backup);
 });
 
+test('portable timer sequences allow only one bounded extra countdown on a timer', () => {
+  const data = values();
+  data.timers[0].nextTimer = { label: 'Break', seconds: 300 };
+  const backup = Backup.create(data, options);
+  assert.deepEqual(Backup.validate(JSON.stringify(backup), options).collections.timers, data.timers);
+  for (const fields of [{ seconds: 0 }, { seconds: 86401 }, { seconds: 1.5 }, { label: '   ' }, { label: '[STOP_TIMER]' },
+    { command: 'open Chrome' }, { nextTimer: { seconds: 10, label: 'Nested' } }]) {
+    const altered = structuredClone(backup);
+    Object.assign(altered.collections.timers[0].nextTimer, fields);
+    assert.throws(() => Backup.validate(altered, options), /timer/i);
+  }
+  backup.collections.timers[0].kind = 'alarm';
+  assert.throws(() => Backup.validate(backup, options), /timer/i);
+});
+
 test('credentials, local device data, unknown versions and unknown collection fields are rejected', () => {
   for (const mutate of [value => value.collections.apiKeys = ['secret'], value => value.collections.preferences.apiKey = 'secret', value => value.collections.schedules[0].enabled = true, value => value.version = 99, value => value.collections.notes[0].path = 'C:\\private', value => value.collections.timers[0].remainingMs = -1]) {
     const value = Backup.create(values(), options); mutate(value); assert.throws(() => Backup.validate(value, options));

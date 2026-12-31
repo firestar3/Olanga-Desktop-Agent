@@ -126,7 +126,8 @@ app.whenReady().then(async () => { try {
     await click('#notesHistoryClose');
   });
   await check('Backup and history dialogs fit narrow enlarged layouts and return focus on close', async () => {
-    main.setMinimumSize(0,0); main.setContentSize(400,650); main.webContents.setZoomFactor(1.25); main.showInactive();
+    main.setMinimumSize(0,0); main.setContentSize(400,650); main.webContents.setZoomFactor(1.25);
+    if (!process.argv.includes('--hidden')) main.showInactive();
     for (const [name, open, selector] of [['backup', () => openOlangaBackups(), '#backupCenterDialog'], ['history', () => openOlangaNotesHistory(), '#notesHistoryDialog']]) {
       await evaluate(() => document.getElementById('workspaceOpen').focus()); await evaluate(open); main.webContents.invalidate(); await pause(160); await main.webContents.capturePage(); await pause(90);
       const metrics = await evaluate(selector => { const dialog = document.querySelector(selector), box = dialog.getBoundingClientRect(); return { left: box.left, right: box.right, width: innerWidth, overflow: dialog.scrollWidth > dialog.clientWidth + 1, scrollTop: dialog.scrollTop, headingVisible: dialog.querySelector('h2').getBoundingClientRect().top >= box.top }; }, selector);

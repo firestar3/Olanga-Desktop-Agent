@@ -55,6 +55,23 @@ test('single generic words, unrelated speech and disabled interruption never sto
   assert.equal(custom.calls.cancelled, 1);
 });
 
+test('wake matchers reuse the current settings and discard removed custom phrases', () => {
+  const { context, calls } = fixture();
+  const define = phrase => [{ phrases: [phrase] }];
+  context.customWakeWordGroups = define('okay laptop');
+  context.getCustomWakePhrases = () => context.customWakeWordGroups.flatMap(item => item.phrases);
+  context.getActiveWakeWords = () => [...context.PRESET_WAKE_WORDS, ...context.getCustomWakePhrases()];
+  const first = context.getWakeVocabulary();
+  context.handleVoskResult('they were talking');
+  assert.equal(context.getWakeVocabulary(), first);
+  context.customWakeWordGroups = define('okay computer');
+  context.handleVoskResult('okay laptop');
+  assert.equal(calls.cancelled, 0);
+  assert.notEqual(context.getWakeVocabulary(), first);
+  context.handleVoskResult('okay computer');
+  assert.equal(calls.cancelled, 1);
+});
+
 test('push-to-talk starts listening, interrupts replies, and a second press sends the request', () => {
   const idle = fixture({ state: 'idle' });
   idle.context.handlePushToTalk();
@@ -93,7 +110,8 @@ test('the live transcript shortens the pause only for a complete local command a
   context.stopRecording();
   assert.equal(sent.options.rough, 'open notepad what is the capital of');
   assert.equal(context.getLiveTranscript(), '');
-  assert.equal(sent.blob.type, 'audio/wav');
+  if (sent.options.encodeBase64) assert.equal(sent.options.encodeBase64().slice(0, 4), 'UklG');
+  else assert.equal(sent.blob.type, 'audio/wav');
 });
 
 test('rough transcript stays current across repeated partials, finalized segments and cancellation', () => {

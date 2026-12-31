@@ -29,9 +29,28 @@ function fixture(options = {}) {
     discardLocalSpeechCapture: () => { recognizerResets++; },
     generation: 0, localRequestId: null, speechRequestId: null, localReplyText: '', localAudio: null, localAudioUrl: null,
     isTtsMuted: false, currentState: 'idle', State: { IDLE: 'idle' } });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../../js/tts.js'), 'utf8'), context);
   vm.runInContext(helper + block, context);
   return { context, buttons, fields, messages, intervals, keydowns, audio, cancelled, resets: () => recognizerResets };
 }
+test('the workbench decodes local answers without a temporary string or unrelated bytes', async () => {
+  const f = fixture();
+  let blob;
+  f.context.URL.createObjectURL = value => { blob = value; return 'blob:reply'; };
+  f.context.atob = () => { throw new Error('Unexpected binary string'); };
+  f.context.Uint8Array = class extends Uint8Array {
+    static fromBase64(text) {
+      assert.equal(text, 'AAAA');
+      return Uint8Array.of(1, 0, 0, 0, 2).subarray(1, 4);
+    }
+  };
+  await f.buttons.get('Ask local model')();
+  await f.buttons.get('Speak local answer')();
+  assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())], [0, 0, 0]);
+  assert.equal(blob.type, 'audio/wav');
+  f.buttons.get('Stop local speech')();
+});
+
 test('cancelled local answer rejects quietly and cannot overwrite the cancellation message', async () => {
   const reply = deferred(), f = fixture({ reply }); const pending = f.buttons.get('Ask local model')();
   await f.buttons.get('Stop local answer')(); reply.reject(new Error('late cancelled request'));

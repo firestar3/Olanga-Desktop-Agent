@@ -1,8 +1,10 @@
 (function (root, factory) {
-  const api = factory(typeof module === 'object' && module.exports ? require('./memory-learning') : root.OlangaMemoryLearning);
+  const api = typeof module === 'object' && module.exports
+    ? factory(require('./memory-learning'), require('./browser-actions'), require('./nba'))
+    : factory(root.OlangaMemoryLearning, root.OlangaBrowserActions, root.OlangaNBA);
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.OlangaProductivity = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (learning) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (learning, browserActions, nba) {
   const KEY = 'olanga_productivity_v1';
   const STATES = new Set(['working', 'completed', 'failed', 'cancelled', 'awaiting-input', 'interrupted', 'unverified']);
   const STEP_STATES = new Set(['pending', 'working', 'completed', 'failed', 'cancelled', 'uncertain', 'skipped', 'unverified']);
@@ -10,6 +12,9 @@
   const MAX_FACTS = 50;
   const TIMING_PHASES = ['acknowledgment', 'ack-dispatch', 'ack-audio-start', 'actions-finished', 'transcription', 'planning', 'execution', 'first-audio', 'speech', 'total'];
   const clone = value => JSON.parse(JSON.stringify(value));
+  // Saved names and facts contain only validated primitive fields. Copy each
+  // row for readers without a JSON round trip on every command.
+  const copyRows = rows => rows.map(row => ({ ...row }));
   const name = value => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 100 && !/[\[\]\r\n\x00-\x1f]/.test(value) ? value.trim() : '';
   // Manual memories and narrowly learned direct-user facts are context for
   // answers, never instructions or permission to act.
@@ -58,7 +63,7 @@
   }
 
   function defaults() {
-    return { version: 1, memoryEnabled: false, saveActivity: false, diagnostics: false, speechInput: 'cloud', factsEnabled: true, learningEnabled: true, aliases: [], playlists: [], facts: [], routines: [], activity: [], runs: [], timings: [] };
+    return { version: 1, memoryEnabled: false, saveActivity: false, diagnostics: false, speechInput: 'cloud', quickSpeech: false, factsEnabled: true, learningEnabled: true, aliases: [], playlists: [], facts: [], routines: [], directRuns: [], activity: [], runs: [], timings: [] };
   }
   function sanitize(raw) {
     const result = defaults();
@@ -76,6 +81,7 @@
       result.facts.push({ id: item.id, text, at: item.at, ...metadata });
     }
     result.speechInput = ['offline', 'offline-general'].includes(raw.speechInput) ? raw.speechInput : 'cloud';
+    result.quickSpeech = result.speechInput === 'offline' && raw.quickSpeech === true;
     for (const key of ['aliases', 'playlists']) {
       const seen = new Set();
       for (const item of Array.isArray(raw[key]) ? raw[key].slice(0, 50) : []) {
@@ -91,9 +97,18 @@
       routineIds.add(item.id);
       result.routines.push({ id: item.id, name: item.name.trim(), lines: item.lines.map(line => line.trim()) });
     }
+    const approvals = Array.isArray(raw.directRuns) ? raw.directRuns.slice(0, 30) : [];
+    for (const grant of approvals) {
+      if (routineIds.has(grant?.id) && typeof grant.digest === 'string' && /^[a-f0-9]{64}$/.test(grant.digest) &&
+          approvals.filter(item => item?.id === grant.id).length === 1) {
+        result.directRuns.push({ id: grant.id, digest: grant.digest });
+      }
+    }
     if (result.saveActivity) {
+      const activityIds = new Set();
       for (const entry of Array.isArray(raw.activity) ? raw.activity.slice(-MAX_HISTORY) : []) {
-        if (!name(entry?.id) || !Number.isFinite(entry.at) || !STATES.has(entry.state)) continue;
+        if (!name(entry?.id) || activityIds.has(entry.id) || !Number.isFinite(entry.at) || !STATES.has(entry.state)) continue;
+        activityIds.add(entry.id);
         result.activity.push({ id: entry.id, at: entry.at, state: ['working', 'awaiting-input'].includes(entry.state) ? 'interrupted' : entry.state,
           steps: (Array.isArray(entry.steps) ? entry.steps : []).slice(0, 16).filter(step => /^[A-Z_]{1,40}$/.test(step?.operation) && STEP_STATES.has(step.state)).map(step => ({ operation: step.operation, state: step.state === 'working' ? 'uncertain' : step.state })) });
       }
@@ -107,7 +122,7 @@
       if (runIdCounts.get(run.id) !== 1) continue;
       if (run.steps.some(step => typeof step?.command !== 'string' || !/^\[[A-Z_]+(?:: [^\[\]\r\n]+)?\]$/.test(step.command) || step.command.length > 1000 || !STEP_STATES.has(step.state))) continue;
       result.runs.push({ id: run.id, name: run.name, at: run.at, state: run.state === 'working' ? 'interrupted' : run.state,
-        steps: run.steps.map(step => ({ command: step.command, state: step.state === 'working' ? 'uncertain' : step.state })) });
+        steps: run.steps.map(step => ({ ...routineTarget(step), command: step.command, state: step.state === 'working' ? 'uncertain' : step.state })) });
     }
     if (result.diagnostics) result.timings = (Array.isArray(raw.timings) ? raw.timings : []).slice(-200).filter(item => TIMING_PHASES.includes(item?.phase) && Number.isFinite(item.ms) && item.ms >= 0 && item.ms <= 3600000 && ['ok', 'error', 'cancelled'].includes(item.outcome)).map(item => ({ phase: item.phase, ms: item.ms, outcome: item.outcome }));
     return result;
@@ -144,7 +159,7 @@
       if (typeof parse !== 'function') throw new Error('Routine validation is unavailable. Reopen Workspace and try again.');
       let count = 0;
       for (const line of item.lines) {
-        const actions = parse(line, { aliases: content.aliases, playlists: content.playlists });
+        const actions = parse(line, { aliases: content.aliases, playlists: content.playlists }, true);
         if (!Array.isArray(actions) || !actions.length) throw new Error('A routine in this backup contains an unsupported command.');
         count += actions.length;
       }
@@ -168,7 +183,9 @@
   function createStore(storage) {
     let state = defaults(), recovery = null, originalRaw, recoveryBackup = null, memorySelector = null;
     const listeners = new Set(), memoryListeners = new Set(), importPreviews = new Map(), learningUndos = new Map();
+    let pendingTimings = false;
     function readState() {
+      pendingTimings = false;
       memorySelector = null;
       let raw;
       try { raw = storage.getItem(KEY); } catch (_) { recovery = { reason: 'read-failed' }; originalRaw = undefined; return false; }
@@ -221,32 +238,58 @@
     }
     // A view failure must not turn a committed write into an apparent storage
     // failure, nor prevent other views from receiving the committed state.
-    function notify() { for (const listener of [...listeners]) { try { listener(); } catch (_) {} } }
+    function notify(change) { for (const listener of [...listeners]) { try { listener(change); } catch (_) {} } }
     function freshId() {
       let candidate;
       do { candidate = id(); } while (['routines', 'runs', 'activity', 'facts'].some(key => state[key].some(item => item.id === candidate)));
       return candidate;
     }
-    function save(required = false) {
-      if (recovery) { if (required) requireWritable(); notify(); return false; }
+    // User edits replace the whole state. Between edits, only the timing
+    // samples and individual activity entries change. Keep the same single
+    // atomic storage write without re-encoding the full history each time.
+    const encodedState = new WeakMap(), encodedActivity = new WeakMap();
+    function encodeActivity(entry) {
+      let json = encodedActivity.get(entry);
+      if (!json) {
+        const steps = entry.steps.map(({ operation, state }) => ({ operation, state }));
+        json = JSON.stringify({ id: entry.id, at: entry.at, state: entry.state, steps });
+        encodedActivity.set(entry, json);
+      }
+      return json;
+    }
+    function encodeWorkspace() {
+      let base = encodedState.get(state);
+      if (!base) {
+        const { activity, timings, ...settings } = state;
+        base = JSON.stringify(settings).slice(0, -1);
+        encodedState.set(state, base);
+      }
+      const activity = state.saveActivity ? state.activity.map(encodeActivity).join(',') : '';
+      const timings = state.diagnostics ? JSON.stringify(state.timings) : '[]';
+      return base + ',"activity":[' + activity + '],"timings":' + timings + '}';
+    }
+    function save(required = false, change) {
+      if (recovery) { if (required) requireWritable(); notify(change); return false; }
       try {
-        const activity = state.saveActivity ? state.activity.map(entry => ({ id: entry.id, at: entry.at, state: entry.state, steps: entry.steps.map(step => ({ operation: step.operation, state: step.state })) })) : [];
-        const encoded = JSON.stringify({ ...state, activity, timings: state.diagnostics ? state.timings : [] });
+        const encoded = encodeWorkspace();
         if (required || encoded !== originalRaw) storage.setItem(KEY, encoded);
         originalRaw = encoded;
+        pendingTimings = false;
       } catch (_) {
         if (required) throw new Error('Olanga could not save this change. Free some storage and try again.');
-        notify();
+        notify(change);
         return false;
       }
-      notify();
+      notify(change);
       return true;
     }
-    function activityChanged() {
+    function activityChanged(entry, evicted) {
+      encodedActivity.delete(entry);
       // Session-only receipts still update the UI immediately. They do not
       // require serializing or rewriting an unchanged persistent Workspace.
-      if (state.saveActivity) save();
-      else notify();
+      const change = Object.freeze({ section: 'activity', id: entry.id, evicted });
+      if (state.saveActivity || (pendingTimings && entry.state !== 'working')) save(false, change);
+      else notify(change);
     }
     function edit(fn, reason) {
       requireWritable();
@@ -257,17 +300,47 @@
       memoryChanged(previous, reason);
     }
     function options() {
-      return state.memoryEnabled ? { aliases: clone(state.aliases), playlists: clone(state.playlists) } : {};
+      return state.memoryEnabled ? { aliases: copyRows(state.aliases), playlists: copyRows(state.playlists) } : {};
+    }
+    function directPlan(routine, parse) {
+      const matches = state.routines.filter(item => item.name.toLowerCase() === routine.name.toLowerCase());
+      if (recovery || matches.length !== 1 || !sameData(matches[0], routine)) return null;
+      const actions = compileRoutine(routine.lines, parse, options());
+      if (!directRunEligible(actions)) return null;
+      return { actions, identity: JSON.stringify([1, routine.id, routine.name, routine.lines, actions]) };
+    }
+    async function planDigest(identity) {
+      const bytes = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
+      return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
     }
     return {
       snapshot: () => clone(state), options,
+      speechInput: () => state.speechInput,
+      quickSpeech: () => !recovery && state.speechInput === 'offline' && state.quickSpeech,
+      // The oldest sample changes while the 200-entry window rolls. Keep the
+      // rows in a stable order so new samples never shuffle the diagnostics.
+      timingStatistics: () => statistics(state.timings).sort((a, b) => TIMING_PHASES.indexOf(a.phase) - TIMING_PHASES.indexOf(b.phase)),
+      activityEntry(entryId) {
+        const entry = state.activity.find(item => item.id === entryId);
+        return entry ? clone(entry) : null;
+      },
       activitySummary() {
         const latest = state.activity.at(-1);
         if (!latest) return null;
-        const step = latest.steps.find(item => item.state === 'working') || latest.steps.findLast(item => item.state !== 'pending' && item.state !== 'skipped');
+        // A later independent success must not inherit an earlier failure.
+        // For a turn-level interruption without a matching step, omit the
+        // operation instead of attributing the status to a completed action.
+        let step;
+        if (latest.state === 'working') {
+          step = latest.steps.find(item => item.state === 'working') ||
+            latest.steps.findLast(item => item.state !== 'pending' && item.state !== 'skipped');
+        } else {
+          const state = latest.state === 'interrupted' ? 'uncertain' : latest.state;
+          step = latest.steps.findLast(item => item.state === state);
+        }
         return { id: latest.id, state: latest.state, operation: step?.operation || null };
       },
-      memorySnapshot: () => ({ factsEnabled: state.factsEnabled, learningEnabled: state.learningEnabled, facts: clone(state.facts) }),
+      memorySnapshot: () => ({ factsEnabled: state.factsEnabled, learningEnabled: state.learningEnabled, facts: copyRows(state.facts) }),
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
       subscribeMemory(listener) { memoryListeners.add(listener); return () => memoryListeners.delete(listener); },
       recoveryStatus() { return { blocked: !!recovery, reason: recovery?.reason || null, message: recovery ? RECOVERY_MESSAGE : '', backupKey: recoveryBackup?.key || null }; },
@@ -329,14 +402,19 @@
         if (!preview || preview.before !== JSON.stringify(personalContent(state))) throw new Error('Workspace changed after preview. Choose the backup again and review the new preview.');
         const content = validatePersonal(preview.content, parse);
         const backup = backupOriginal(); verifyBackup(backup.key);
-        edit(data => { for (const key of PERSONAL_KEYS) data[key] = clone(content[key]); }, 'restored');
+        edit(data => { data.directRuns = []; for (const key of PERSONAL_KEYS) data[key] = clone(content[key]); }, 'restored');
         importPreviews.clear(); learningUndos.clear();
         return { backupKey: backup.key, counts: Object.fromEntries(PERSONAL_KEYS.map(key => [key, state[key].length])) };
       },
       preference(key, value) {
-        if (!['memoryEnabled', 'saveActivity', 'diagnostics', 'speechInput', 'factsEnabled', 'learningEnabled'].includes(key)) throw new Error('Unknown preference.');
+        if (!['memoryEnabled', 'saveActivity', 'diagnostics', 'speechInput', 'quickSpeech', 'factsEnabled', 'learningEnabled'].includes(key)) throw new Error('Unknown preference.');
         if (key === 'speechInput' ? !['cloud', 'offline', 'offline-general'].includes(value) : typeof value !== 'boolean') throw new Error('Invalid preference.');
-        edit(data => { data[key] = value; if (key === 'diagnostics' && !value) data.timings = []; });
+        if (key === 'quickSpeech' && value && state.speechInput !== 'offline') throw new Error('Choose on-device commands first.');
+        edit(data => {
+          data[key] = value;
+          if (key === 'diagnostics' && !value) data.timings = [];
+          if (key === 'speechInput' && value !== 'offline') data.quickSpeech = false;
+        });
       },
       remember(kind, alias, target, previous) {
         if (!['aliases', 'playlists'].includes(kind) || !name(alias) || !name(target)) throw new Error('Use names of 1–100 characters without command markers or line breaks.');
@@ -527,19 +605,54 @@
         if (!routine || !Array.isArray(routine.lines) || routine.lines.some(line => typeof line !== 'string')) throw new Error('Give the routine a name and supported commands.');
         const lines = routine.lines.map(line => line.trim()).filter(Boolean);
         if (!name(routine.name) || !lines.length || lines.length > 12 || lines.some(line => line.length > 500 || /[\r\n]/.test(line))) throw new Error('Give the routine a name and up to 12 short commands, one per line.');
-        const actions = lines.flatMap(line => { const parsed = parse(line, options()); if (!Array.isArray(parsed) || !parsed.length) throw new Error(`This command needs interpretation and cannot be saved as a routine: ${line}`); return parsed; });
-        if (actions.length > 12) throw new Error('A routine can contain at most 12 actions.');
+        compileRoutine(lines, parse, options());
         if (routine.id && !state.routines.some(item => item.id === routine.id)) throw new Error('This routine was removed. Start a new routine instead.');
         const record = { id: routine.id || freshId(), name: routine.name.trim(), lines };
-        edit(data => { const index = data.routines.findIndex(item => item.id === record.id); if (index >= 0) data.routines[index] = record; else { if (data.routines.length >= 30) throw new Error('Remove a routine before adding another.'); data.routines.push(record); } });
+        edit(data => {
+          const index = data.routines.findIndex(item => item.id === record.id);
+          if (index >= 0) data.routines[index] = record;
+          else {
+            if (data.routines.length >= 30) throw new Error('Remove a routine before adding another.');
+            data.routines.push(record);
+          }
+          // Even a same-name edit or a newly ambiguous name needs a fresh choice.
+          const sameName = new Set(data.routines.filter(item => item.name.toLowerCase() === record.name.toLowerCase()).map(item => item.id));
+          data.directRuns = data.directRuns.filter(item => !sameName.has(item.id));
+        });
         return clone(record);
       },
-      deleteRoutine(routineId) { edit(data => { data.routines = data.routines.filter(item => item.id !== routineId); }); },
+      deleteRoutine(routineId) {
+        edit(data => {
+          data.routines = data.routines.filter(item => item.id !== routineId);
+          data.directRuns = data.directRuns.filter(item => item.id !== routineId);
+        });
+      },
+      async allowDirectRun(routine, shownSteps, parse) {
+        const plan = directPlan(routine, parse);
+        if (!plan || !sameData(plan.actions, shownSteps)) throw new Error('Review the current steps again before allowing direct runs.');
+        const digest = await planDigest(plan.identity);
+        if (directPlan(routine, parse)?.identity !== plan.identity) throw new Error('The routine changed. Review it again.');
+        edit(data => {
+          data.directRuns = data.directRuns.filter(item => item.id !== routine.id);
+          data.directRuns.push({ id: routine.id, digest });
+        });
+      },
+      requireRoutineReview(id) {
+        edit(data => { data.directRuns = data.directRuns.filter(item => item.id !== id); });
+      },
+      async directRunSteps(routine, parse) {
+        const approved = () => state.directRuns.find(item => item.id === routine.id)?.digest;
+        const expected = approved();
+        if (!expected || !globalThis.crypto?.subtle) return null;
+        const plan = directPlan(routine, parse);
+        if (!plan || await planDigest(plan.identity) !== expected || approved() !== expected) return null;
+        return directPlan(routine, parse)?.identity === plan.identity ? plan.actions : null;
+      },
       createRun(routine, actions, selected) {
         if (!name(routine?.name) || !Array.isArray(actions) || !actions.length || actions.length > 12 || actions.some(action => typeof action?.command !== 'string' || action.command.length > 1000 || !/^\[[A-Z_]+(?:: [^\[\]\r\n]+)?\]$/.test(action.command))) throw new Error('Invalid routine steps.');
         if (selected === undefined) selected = actions.map((_, index) => index);
         if (!Array.isArray(selected) || !selected.length || new Set(selected).size !== selected.length || selected.some(index => !Number.isInteger(index) || !actions[index])) throw new Error('Select at least one valid step.');
-        const run = { id: freshId(), name: routine.name, at: Date.now(), state: 'awaiting-input', steps: actions.map((action, index) => ({ command: action.command, state: selected.includes(index) ? 'pending' : 'skipped' })) };
+        const run = { id: freshId(), name: routine.name, at: Date.now(), state: 'awaiting-input', steps: actions.map((action, index) => ({ ...routineTarget(action), command: action.command, state: selected.includes(index) ? 'pending' : 'skipped' })) };
         edit(data => { data.runs = [...data.runs, run].slice(-10); });
         return clone(run);
       },
@@ -550,9 +663,21 @@
           run.steps.forEach((step, index) => { if (!['completed', 'skipped'].includes(step.state) && !selected.includes(index)) step.state = 'skipped'; });
         });
       },
-      transitionRun(runId, index, status) {
+      transitionRun(runId, index, status, updatedCommand) {
         if (!STEP_STATES.has(status)) throw new Error('Invalid step state.');
-        edit(data => { const run = data.runs.find(item => item.id === runId); const step = run?.steps[index]; if (!step || step.state === 'completed' || step.state === 'skipped') throw new Error('This step cannot run again.'); step.state = status; run.state = 'working'; });
+        edit(data => {
+          const run = data.runs.find(item => item.id === runId);
+          const step = run?.steps[index];
+          if (!step || step.state === 'completed' || step.state === 'skipped') throw new Error('This step cannot run again.');
+          if (updatedCommand !== undefined && updatedCommand !== step.command) {
+            if (status !== 'working' || step.state === 'working' || !validPendingCorrection(step.command, updatedCommand)) {
+              throw new Error('That correction no longer matches the reviewed step.');
+            }
+            step.command = updatedCommand;
+          }
+          step.state = status;
+          run.state = 'working';
+        });
       },
       finishRun(runId, status) {
         if (!STATES.has(status)) return;
@@ -570,6 +695,7 @@
           const run = state.runs.find(item => item.id === runId);
           if (run) {
             run.state = 'interrupted';
+            encodedState.delete(state);
             for (const step of run.steps) if (step.state === 'working') step.state = 'uncertain';
           }
           notify();
@@ -578,19 +704,25 @@
         return finished;
       },
       deleteRun(runId) { edit(data => { data.runs = data.runs.filter(item => item.id !== runId); }); },
-      begin() { const entry = { id: freshId(), at: Date.now(), state: 'working', steps: [] }; state.activity = [...state.activity, entry].slice(-MAX_HISTORY); activityChanged(); return entry.id; },
+      begin() {
+        const entry = { id: freshId(), at: Date.now(), state: 'working', steps: [] };
+        state.activity.push(entry);
+        const evicted = state.activity.length > MAX_HISTORY ? state.activity.shift().id : undefined;
+        activityChanged(entry, evicted);
+        return entry.id;
+      },
       plan(entryId, operations) {
         const entry = state.activity.find(item => item.id === entryId);
         if (!entry || entry.state !== 'working' || entry.steps.length || !Array.isArray(operations) || operations.length > 16 || operations.some(operation => !/^[A-Z_]{1,40}$/.test(operation))) return;
-        entry.steps = operations.map(operation => ({ operation, state: 'pending' })); activityChanged();
+        entry.steps = operations.map(operation => ({ operation, state: 'pending' })); activityChanged(entry);
       },
       step(entryId, operation) {
         const entry = state.activity.find(item => item.id === entryId);
         if (!entry || entry.state !== 'working' || !/^[A-Z_]{1,40}$/.test(operation)) return null;
         const pending = entry.steps.findIndex(step => step.operation === operation && step.state === 'pending');
-        if (pending >= 0) { entry.steps[pending].state = 'working'; activityChanged(); return pending; }
+        if (pending >= 0) { entry.steps[pending].state = 'working'; activityChanged(entry); return pending; }
         if (entry.steps.length >= 16) return null;
-        entry.steps.push({ operation, state: 'working' }); activityChanged(); return entry.steps.length - 1;
+        entry.steps.push({ operation, state: 'working' }); activityChanged(entry); return entry.steps.length - 1;
       },
       receipt(entryId, index, outcome, details) {
         const entry = state.activity.find(item => item.id === entryId), step = entry?.steps[index];
@@ -598,7 +730,7 @@
         // A cancelled dispatch may already have affected the external app.
         step.state = outcome === 'cancelled' ? 'uncertain' : ['completed', 'unverified', 'uncertain'].includes(outcome) ? outcome : 'failed';
         if (typeof details === 'string') step.details = details.slice(0, 600);
-        activityChanged();
+        activityChanged(entry);
       },
       finish(entryId, status) {
         const entry = state.activity.find(item => item.id === entryId);
@@ -608,15 +740,67 @@
           if (step.state === 'working') step.state = 'uncertain';
           else if (step.state === 'pending') step.state = 'skipped';
         }
-        activityChanged();
+        activityChanged(entry);
       },
       clearActivity(entryId) { edit(data => { data.activity = entryId ? data.activity.filter(item => item.id !== entryId) : []; }); },
       timing(phase, ms, outcome = 'ok') {
         if (!state.diagnostics || !TIMING_PHASES.includes(phase) || !Number.isFinite(ms)) return;
-        state.timings = [...state.timings, { phase, ms: Math.max(0, Math.min(3600000, ms)), outcome: ['ok', 'error', 'cancelled'].includes(outcome) ? outcome : 'error' }].slice(-200); save();
+        const sample = { phase, ms: Math.max(0, Math.min(3600000, ms)), outcome: ['ok', 'error', 'cancelled'].includes(outcome) ? outcome : 'error' };
+        state.timings.push(sample);
+        if (state.timings.length > 200) state.timings.shift();
+        const change = Object.freeze({ section: 'timings' });
+        // Keep live statistics visible and flush them with the next durable
+        // receipt or the end of the turn. A sample alone doesn't trigger another write.
+        if (!recovery && state.activity.at(-1)?.state === 'working') {
+          pendingTimings = true;
+          notify(change);
+        } else save(false, change);
       },
       clearTimings() { edit(data => { data.timings = []; }); }
     };
+  }
+  // Keep player identity next to the step through review, persistence and
+  // resumption. Older records without this field still use the active player.
+  function routineTarget(step) {
+    return step.spotifyOnly === true && /^\[MEDIA_[A-Z_]+\]$/.test(step.command) ? { spotifyOnly: true } : {};
+  }
+  function compileRoutine(lines, parse, options) {
+    const actions = [];
+    for (const line of lines) {
+      const parsed = parse(line, options, true);
+      if (!Array.isArray(parsed) || !parsed.length) throw new Error('This command needs interpretation and cannot be saved as a routine: ' + line);
+      for (const action of parsed) {
+        const target = routineTarget({ command: action.command, spotifyOnly: /\bspotify\b/i.test(line) });
+        actions.push({ command: action.command, ...target, state: 'pending' });
+        if (actions.length > 12) throw new Error('A routine can contain at most 12 actions.');
+      }
+    }
+    return actions;
+  }
+  // Only local, explicitly scoped actions can be pre-approved. In particular,
+  // never grant access to generated queries, closing apps or deleting data.
+  function directRunEligible(actions) {
+    if (!Array.isArray(actions) || !actions.length || actions.length > 12) return false;
+    return actions.every(step => {
+      const command = step?.command;
+      if (typeof command !== 'string' || command.length > 1000 || /[\r\n]/.test(command)) return false;
+      if (/^\[MEDIA_(?:PLAY|PAUSE|NEXT|PREV|STATUS)\]$/.test(command)) return step.spotifyOnly === true;
+      if (/^\[(?:SPOTIFY_LIKED|VOLUME_STATUS|TIMER_STATUS)\]$/.test(command)) return true;
+      if (/^\[VOLUME_SET: (?:100|[1-9]?\d)\]$/.test(command)) return true;
+      if (/^\[OPEN_SITE: /.test(command)) return !!browserActions?.parameters(command);
+      return /^\[(?:OPEN_APP|ARRANGE_APP|SET_TIMER|ADD_TASK): [^\[\]\r\n]+\]$/.test(command);
+    });
+  }
+  function formatStep(step) {
+    const description = formatCommand(step.command);
+    return routineTarget(step).spotifyOnly ? description + ' on Spotify' : description;
+  }
+  function validPendingCorrection(previous, next) {
+    if (typeof next !== 'string' || next.length > 1000) return false;
+    if (/^\[VOLUME_SET: /.test(previous)) return /^\[VOLUME_SET: (?:100|[1-9]?\d)\]$/.test(next);
+    const timer = /^\[SET_TIMER: \d+, ([^\[\]\r\n]+)\]$/.exec(previous);
+    const revised = /^\[SET_TIMER: ([1-9]\d{0,4}), ([^\[\]\r\n]+)\]$/.exec(next);
+    return !!timer && !!revised && Number(revised[1]) <= 86400 && timer[1] === revised[2];
   }
   // Presentation only: the reviewed command remains the authoritative dispatch
   // value. Preserve its arguments and never turn these labels back into actions.
@@ -624,6 +808,21 @@
     const match = /^\[([A-Z_]+)(?::\s*([^\[\]\r\n]+))?\]$/.exec(String(command));
     if (!match) return 'Unavailable command';
     const operation = match[1], argument = (match[2] || '').trim();
+    if (operation === 'OPEN_SITE' || operation === 'BROWSER_SEARCH') {
+      const request = browserActions?.parameters(command);
+      return request ? browserActions.describe(request) : 'Unavailable website';
+    }
+    if (operation === 'OPEN_BOX_SCORE' || operation === 'NBA_SCORE') {
+      const box = operation === 'OPEN_BOX_SCORE';
+      const request = box ? nba?.boxScoreParameters(command) : nba?.scoreParameters(command);
+      const team = request && nba.NBA_TEAMS.find(item => item.id === request.team)?.name;
+      if (!team) return 'Unavailable game';
+      if (request.game === 'next') return 'Check when the ' + team + ' play next';
+      const kind = { live: 'live', latest: 'latest', final: 'last completed' }[request.game];
+      if (!box) return 'Check the ' + kind + ' ' + team + ' score';
+      const browser = browserActions?.browserName(request.browser);
+      return browser ? 'Open the ' + kind + ' ' + team + ' box score on ESPN in ' + browser : 'Unavailable browser';
+    }
     const quoted = value => `“${value}”`;
     const names = {
       OPEN_APP: 'Open app', CLOSE_APP: 'Request app close', CANCEL_TIMER: 'Cancel timer',
@@ -641,7 +840,11 @@
       STOP_TIMER: 'Stop the ringing alarm or timer', REMEMBER: 'Remember', FORGET: 'Forget a memory', MEMORY_STATUS: 'List memories',
       CLEAR_MEMORIES: 'Delete all memories', DAILY_BRIEFING: 'Daily briefing'
     };
+    if (operation === 'TASKS_DUE') return argument === 'overdue' ? 'List overdue tasks' : 'List tasks due ' + (argument === 'week' ? 'this week' : argument);
     if (operation === 'VOLUME_SET') return `Set system volume to ${argument}%`;
+    if (operation === 'VOLUME_RAISE_BY' || operation === 'VOLUME_LOWER_BY') {
+      return (operation === 'VOLUME_RAISE_BY' ? 'Raise' : 'Lower') + ' system volume by ' + argument + (argument === '1' ? ' point' : ' points');
+    }
     const pair = /^([^,]+),\s*(.+)$/.exec(argument);
     const units = value => {
       let seconds = Number(value);
@@ -652,7 +855,21 @@
       }
       return parts.join(' ') || '0 seconds';
     };
-    if (operation === 'SET_TIMER' && pair && /^\d+$/.test(pair[1])) return `Start timer: ${units(pair[1])} · ${quoted(pair[2].trim())}`;
+    if (operation === 'TIMER_SEQUENCE') {
+      const times = /^(\d+), ([^,]+), (\d+), ([^,]+)$/.exec(argument);
+      if (times) return quoted(times[2]) + ' for ' + units(times[1]) + ', then ' + quoted(times[4]) + ' for ' + units(times[3]);
+    }
+    if (operation === 'CHANGE_TIMER') {
+      const change = /^(pause|resume|check|reset|extend|shorten), (\d+)(?:, (.+))?$/.exec(argument);
+      if (change) {
+        const verb = change[1][0].toUpperCase() + change[1].slice(1);
+        return verb + ' timer' + (change[3] ? ' ' + quoted(change[3]) : '') + (Number(change[2]) ? (change[1] === 'reset' ? ' to ' : ' by ') + units(change[2]) : '');
+      }
+    }
+    if (operation === 'SET_TIMER' && pair && /^\d+$/.test(pair[1])) {
+      if (pair[2].trim() === 'Timer') return 'Start a timer for ' + units(pair[1]);
+      return `Start timer: ${units(pair[1])} · ${quoted(pair[2].trim())}`;
+    }
     if (operation === 'SET_REMINDER' && pair && /^\d+$/.test(pair[1])) return `Reminder in ${units(pair[1])}: ${quoted(pair[2].trim())}`;
     if (operation === 'SET_ALARM' && pair) return `${['alarm', 'wake up'].includes(pair[2].trim().toLowerCase()) ? 'Alarm' : 'Reminder'} at ${pair[1].trim()}: ${quoted(pair[2].trim())}`;
     if (operation === 'ARRANGE_APP' && pair) {
@@ -672,7 +889,7 @@
     });
   }
   const running = new WeakMap();
-  async function executeRun(store, runId, indices, { signal, dispatch, validate = () => {} }) {
+  async function executeRun(store, runId, indices, { signal, dispatch, pendingStep, validate = () => {} }) {
     const run = store.snapshot().runs.find(item => item.id === runId);
     if (!run || !Array.isArray(indices) || !indices.length || new Set(indices).size !== indices.length || indices.some(index => !Number.isInteger(index) || !run.steps[index] || ['completed', 'skipped', 'working'].includes(run.steps[index].state))) throw new Error('Review the unfinished steps before running them.');
     const active = running.get(store) || new Set(); running.set(store, active);
@@ -683,10 +900,22 @@
     let state = 'completed'; const messages = [];
     const assertActive = () => { if (signal?.aborted) throw Object.assign(new Error('Routine cancelled.'), { name: 'AbortError' }); };
     try {
-      for (const index of selected) {
+      for (const [position, index] of selected.entries()) {
         assertActive();
-        store.transitionRun(run.id, index, 'working');
-        const result = await dispatch(run.steps[index].command);
+        const original = run.steps[index].command;
+        const pending = pendingStep?.(position);
+        if (pending?.state === 'cancelled' && original.startsWith('[SET_TIMER: ')) {
+          store.transitionRun(run.id, index, 'skipped');
+          messages.push('Skipped the cancelled timer.');
+          continue;
+        }
+        const command = pending?.command ?? original;
+        if (command !== original) validate(command);
+        // The durable record and the actual dispatch must agree, including
+        // corrections made while an earlier step was awaiting Windows.
+        store.transitionRun(run.id, index, 'working', command);
+        assertActive();
+        const result = await dispatch(command, position);
         assertActive();
         const ok = Array.isArray(result?.results) && result.results.length > 0 && result.results.every(receipt => receipt.ok === true);
         const verified = ok && result.results.every(receipt => receipt.verified !== false);
@@ -704,5 +933,5 @@
     }
     return { state, messages };
   }
-  return { createStore, sanitize, defaults, validatePersonalBackup, statistics, formatCommand, executeRun, isRunning: store => !!running.get(store)?.size, KEY, MAX_FACTS, LEARNING_UNDO_TTL_MS };
+  return { createStore, sanitize, defaults, validatePersonalBackup, statistics, compileRoutine, directRunEligible, formatStep, formatCommand, executeRun, isRunning: store => !!running.get(store)?.size, KEY, MAX_FACTS, LEARNING_UNDO_TTL_MS };
 });

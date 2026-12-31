@@ -37,6 +37,21 @@
 .companion-message { color: var(--warning); }
 /* Only the cards respond to window size. Existing pages and controls retain
    their original dimensions and positions underneath this fixed overlay. */
+@media (min-width: 1001px) {
+  /* Keep the cards near the midpoint, above the checklist at its fullest.
+     Very short windows can scroll just the scores and playback controls. */
+  #companionRail {
+    --rail-start: 156px;
+    --rail-end: calc(100vh - var(--home-task-height) - 40px);
+    top: clamp(var(--rail-start), var(--rail-end) - 330px, 50vh - 165px);
+    max-height: min(330px, var(--rail-end) - var(--rail-start));
+    height: 330px; justify-content: center; transform: none; pointer-events: none;
+  }
+  .companion-cards-content { pointer-events: auto; }
+}
+@media (min-width: 1001px) and (max-height: 760px) {
+  #companionRail { --rail-start: 116px; }
+}
 @media (max-width: 1200px) {
   #companionRail { right: 16px; width: 224px; }
   .companion-cards-content { gap: 12px; }

@@ -342,10 +342,13 @@ function splitOnWordBoundaries(text, targetChars) {
 // Bumped for every new Magpie reply so a superseded queue stops itself.
 let magpieSpeechSequence = 0;
 let speechRequestSequence = 0;
+let speechRequestId = 0;
 let cancelAssistantAcknowledgement = null;
 let cancelAssistantPlayback = null;
 let cancelAssistantSynthesis = null;
 const magpieAudioCache = new Map();
+const MAGPIE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const MAGPIE_CACHE_MAX_ENTRIES = 24;
 // Final-response prefetches belong to one waiting turn. Only explicitly
 // approved generic receipts can reuse cache; personal speech stays transient.
 const preparedAssistantResponses = new WeakMap();
@@ -353,10 +356,11 @@ const pendingAssistantResponses = new Set();
 const cancelledAssistantResponses = new WeakSet();
 
 function stopAssistantSpeech({ preservePrepared } = {}) {
+  if (isTtsMuted) magpieAudioCache.clear();
   speechRequestSequence++;
   magpieSpeechSequence++;
   for (const record of pendingAssistantResponses) if (record.handle !== preservePrepared) record.cancel();
-  if (cancelAssistantAcknowledgement) cancelAssistantAcknowledgement();
+  cancelAssistantAcknowledgement?.();
   if (cancelAssistantSynthesis) cancelAssistantSynthesis();
   if (cancelAssistantPlayback) cancelAssistantPlayback();
   try { synthesis.cancel(); } catch (_) {}
@@ -367,9 +371,8 @@ function stopAssistantSpeech({ preservePrepared } = {}) {
   clearSpeakingWatchdog();
 }
 
-// A receipt should be audible before any remote request starts. Keep this on
-// the local voice even when Magpie is selected, and leave the request's working
-// state alone. The caller awaits it before speaking the completed result.
+// Start immediately on the local voice. A ready result may replace an
+// unstarted acknowledgement. Once audible, always let it finish.
 function speakAssistantAcknowledgement(text, signal, { onStart } = {}) {
   const message = String(text || '').trim();
   if (!message || isTtsMuted || isMuted || currentVolume <= 0 || signal?.aborted) {
@@ -395,7 +398,6 @@ function speakAssistantAcknowledgement(text, signal, { onStart } = {}) {
       if (cancelAssistantAcknowledgement === cancel) cancelAssistantAcknowledgement = null;
       resolve(completed);
     };
-    const cancel = () => finish(false);
     const interrupt = () => {
       if (settled) return;
       const ownsSpeech = sequence === speechRequestSequence && cancelAssistantAcknowledgement === cancel;
@@ -405,6 +407,13 @@ function speakAssistantAcknowledgement(text, signal, { onStart } = {}) {
       }
     };
 
+    const cancel = () => finish(false);
+    cancel.yieldToResult = (owner, localVoice = false) => {
+      // Windows may already be speaking before the onstart event arrives.
+      if (!owner || owner !== signal || owner.aborted || started || settled ||
+          cancelAssistantAcknowledgement !== cancel || (localVoice && !utterance?.voice) || synthesis.speaking !== false) return;
+      interrupt();
+    };
     cancelAssistantAcknowledgement = cancel;
     signal?.addEventListener('abort', interrupt, { once: true });
     try {
@@ -413,15 +422,26 @@ function speakAssistantAcknowledgement(text, signal, { onStart } = {}) {
       if (voice) utterance.voice = voice;
       utterance.rate = Number.isFinite(ttsRate) && ttsRate > 0 ? ttsRate : 1;
       utterance.volume = currentVolume;
-      utterance.onstart = () => { if (!settled && !started && !signal?.aborted) { started = true; try { onStart?.(); } catch (_) {} } };
-      utterance.onend = () => finish(true);
-      utterance.onerror = () => finish(false);
-      // Contextual acknowledgments need room for two short actions at the
-      // selected speech rate. Still release the reply if Windows loses its
-      // completion event; this does not delay synthesis or action dispatch.
       const words = message.split(/\s+/).length;
       const acknowledgementMs = Math.min(12000, Math.max(5000, Math.ceil(words * 450 / utterance.rate + 2000)));
-      watchdog = setTimeout(interrupt, acknowledgementMs);
+      utterance.onstart = () => {
+        if (settled || started || signal?.aborted) return;
+        started = true;
+        clearTimeout(watchdog);
+        watchdog = setTimeout(interrupt, acknowledgementMs);
+        try { onStart?.(); } catch (_) {}
+      };
+      utterance.onend = () => finish(true);
+      utterance.onerror = () => finish(false);
+      // A silent Windows queue should not hold the real result for the full
+      // duration of an acknowledgement. Keep the full allowance once speaking.
+      watchdog = setTimeout(() => {
+        if (settled || started) return;
+        if (synthesis.speaking) {
+          clearTimeout(watchdog);
+          watchdog = setTimeout(interrupt, acknowledgementMs);
+        } else interrupt();
+      }, 1500);
       if (signal?.aborted) { interrupt(); return; }
       // The platform default voice can speak while getVoices() is still empty.
       synthesis.speak(utterance);
@@ -434,34 +454,79 @@ function speakAssistantAcknowledgement(text, signal, { onStart } = {}) {
 
 function speechCancelledError() { return Object.assign(new Error('Speech cancelled'), { name: 'AbortError' }); }
 
+function resetMagpieAudio() {
+  // Never put credentials in a cache key. Old requests cannot repopulate a
+  // cleared map because cacheMagpieAudio checks entry identity on settlement.
+  magpieAudioCache.clear();
+  magpieUnavailableUntil = 0;
+}
+
+function magpieCacheKey(text, voice) {
+  return JSON.stringify([voice.voiceName, voice.languageCode, text]);
+}
+
+// Short text can still produce seconds of uncompressed audio. Keep one
+// in-flight request per key and evict cold, settled WAVs by their actual size.
+function cacheMagpieAudio(key, audio, owner) {
+  if (magpieAudioCache.size >= MAGPIE_CACHE_MAX_ENTRIES) magpieAudioCache.delete(magpieAudioCache.keys().next().value);
+  const entry = { audio, size: 0, owner };
+  magpieAudioCache.set(key, entry);
+  audio.then(blob => {
+    if (magpieAudioCache.get(key) !== entry) return;
+    if (blob.size > MAGPIE_CACHE_MAX_BYTES) { magpieAudioCache.delete(key); return; }
+    entry.owner = null;
+    entry.size = blob.size;
+    let bytes = 0;
+    for (const record of magpieAudioCache.values()) bytes += record.size;
+    for (const [candidate, record] of magpieAudioCache) {
+      if (bytes <= MAGPIE_CACHE_MAX_BYTES) break;
+      if (record.size) { magpieAudioCache.delete(candidate); bytes -= record.size; }
+    }
+  }, () => { if (magpieAudioCache.get(key) === entry) magpieAudioCache.delete(key); });
+}
+
 function getMagpieAudio(text, voiceConfig, { cache = true, signal } = {}) {
   if (signal?.aborted) return Promise.reject(speechCancelledError());
-  const cacheKey = JSON.stringify([voiceConfig.voiceName, voiceConfig.languageCode, text]);
-  const cacheable = cache && !signal && text.length <= 180;
-  if (cacheable && magpieAudioCache.has(cacheKey)) return magpieAudioCache.get(cacheKey);
-  let timeout, abort;
-  const cancelled = signal && new Promise((_, reject) => {
-    abort = () => reject(speechCancelledError());
-    signal.addEventListener('abort', abort, { once: true });
-  });
+  const cacheKey = magpieCacheKey(text, voiceConfig);
+  const cacheable = cache && text.length <= 180;
+  const entry = cacheable && magpieAudioCache.get(cacheKey);
+  // A stream may share its own pending audio. Other streams can reuse the
+  // completed WAV, but must never depend on a previous turn's cancellation.
+  if (entry && (!entry.owner || entry.owner === signal)) {
+    magpieAudioCache.delete(cacheKey);
+    magpieAudioCache.set(cacheKey, entry);
+    return entry.audio;
+  }
+  const api = window.electronAPI;
+  const requestId = globalThis.crypto?.randomUUID?.() || `speech-${Date.now()}-${++speechRequestId}`;
+  let timeout, abort, cancelled = false;
+  const cancelRemote = () => {
+    if (cancelled) return;
+    cancelled = true;
+    try { api.nvidiaTtsCancel?.(requestId)?.catch?.(() => {}); } catch (_) { /* The window may be closing. */ }
+  };
   let request;
-  try { request = window.electronAPI.nvidiaTtsSynthesize({ apiKey: nvidiaApiKey, text, voiceName: voiceConfig.voiceName || defaultNvidiaVoiceName, languageCode: voiceConfig.languageCode || 'en-US' }); }
-  catch (error) { signal?.removeEventListener('abort', abort); return Promise.reject(error); }
-  const audio = Promise.race([
-    request,
-    new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Magpie TTS timed out')), text.length <= 180 ? 8000 : 20000); }),
-    ...(cancelled ? [cancelled] : [])
-  ]).then(result => {
-    if (signal?.aborted) throw speechCancelledError();
-    const audioBytes = decodeBase64ToUint8Array(result.audioBase64 || '');
+  try {
+    request = api.nvidiaTtsSynthesize({ requestId, audioFormat: 'pcm16', apiKey: nvidiaApiKey, text,
+      voiceName: voiceConfig.voiceName || defaultNvidiaVoiceName, languageCode: voiceConfig.languageCode || 'en-US' });
+  } catch (error) { return Promise.reject(error); }
+  const interrupted = new Promise((_, reject) => {
+    abort = () => { reject(speechCancelledError()); cancelRemote(); };
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    timeout = setTimeout(() => {
+      reject(new Error('Magpie TTS timed out'));
+      cancelRemote();
+    }, text.length <= 180 ? 8000 : 20000);
+  });
+  const audio = Promise.race([request, interrupted]).then(result => {
+    if (signal?.aborted || result?.cancelled) throw speechCancelledError();
+    const audioBytes = result?.pcm ?? decodeBase64ToUint8Array(result?.audioBase64 || '');
+    if (!(audioBytes instanceof Uint8Array) || audioBytes.byteLength % 2) throw new Error('Invalid Magpie PCM audio');
     if (!audioBytes.length) throw new Error('Magpie returned empty audio');
     return pcmToWav(audioBytes, 22050, 1, 16);
   }).finally(() => { clearTimeout(timeout); signal?.removeEventListener('abort', abort); });
-  if (cacheable) {
-    if (magpieAudioCache.size >= 24) magpieAudioCache.delete(magpieAudioCache.keys().next().value);
-    magpieAudioCache.set(cacheKey, audio);
-    audio.catch(() => { if (magpieAudioCache.get(cacheKey) === audio) magpieAudioCache.delete(cacheKey); });
-  }
+  if (cacheable) cacheMagpieAudio(cacheKey, audio, signal);
   return audio;
 }
 
@@ -471,17 +536,29 @@ function isReusableAssistantSpeechReceipt(text) {
   // Complete, fixed-format receipts only: no task labels, song titles, memory
   // details, arbitrary app names or generated prose enter this reusable cache.
   const value = String(text || '').trim();
-  return value.length > 0 && value.length <= 180 && /^(?:(?:System volume is \d{1,3}(?:\.\d{1,2})?%|System audio is (?:muted|unmuted)|Playback (?:paused|resumed)|Your liked songs are playing now|(?:Spotify|Discord|Chrome|Google Chrome|Edge|Microsoft Edge|Firefox|Notepad|Calculator|Word|Excel|PowerPoint|Outlook|Teams|Slack|Visual Studio Code|File Explorer) is open|It has multiple windows open|Windows kept the current app in front|Muted|Okay)\.(?:\s+|$))+$/i.test(value);
+  return value.length > 0 && value.length <= 180 && /^(?:(?:System volume is \d{1,3}(?:\.\d{1,2})?%|System audio is (?:muted|unmuted)|Playback (?:paused|resumed|is already paused)|Music is already playing|Your liked songs are playing now|(?:Spotify|Discord|Chrome|Google Chrome|Edge|Microsoft Edge|Firefox|Notepad|Calculator|Word|Excel|PowerPoint|Outlook|Teams|Slack|Visual Studio Code|File Explorer) is open|It has multiple windows open|Windows kept the current app in front|Muted|Okay)\.(?:\s+|$))+$/i.test(value);
 }
 
 function prepareAssistantResponseSpeech(text, { signal, memorySensitive = false } = {}) {
-  if (signal?.aborted || isTtsMuted || ttsEngine !== 'magpie' || !nvidiaApiKey || Date.now() < magpieUnavailableUntil) return null;
+  if (signal?.aborted || isTtsMuted || !text?.trim()) return null;
+  const acknowledgement = cancelAssistantAcknowledgement;
+  if (ttsEngine !== 'magpie' || Date.now() < magpieUnavailableUntil) {
+    acknowledgement?.yieldToResult(signal, true);
+    return null;
+  }
+  if (!nvidiaApiKey) return null;
   const chunks = splitIntoSpeechChunks(text);
   if (!chunks.length) return null;
   const reusable = memorySensitive !== true && isReusableAssistantSpeechReceipt(text);
-  // Short non-generic first chunks already benefit from normal playback's
-  // cache. Leave them on that path, preserving repeated-reply call counts.
-  if (!reusable && chunks[0].length <= 180) return null;
+  if (!reusable && chunks[0].length <= 180) {
+    // A repeated reply may already be playable. Peek only, without creating
+    // a request or retaining personal text in a prepared-response handle.
+    if (acknowledgement && !memorySensitive && magpieAudioCache.size) {
+      const key = magpieCacheKey(chunks[0], getSelectedNvidiaVoiceConfig());
+      if (magpieAudioCache.get(key)?.size) acknowledgement.yieldToResult(signal);
+    }
+    return null;
+  }
   const voiceConfig = getSelectedNvidiaVoiceConfig(), controller = new AbortController();
   const handle = Object.freeze({});
   const record = { handle, text: String(text), chunk: chunks[0], voiceName: voiceConfig.voiceName, languageCode: voiceConfig.languageCode,
@@ -498,10 +575,17 @@ function prepareAssistantResponseSpeech(text, { signal, memorySensitive = false 
   record.cancel = () => { record.cancelled = true; cancelledAssistantResponses.add(handle); record.discard(); };
   signal?.addEventListener('abort', record.cancel, { once: true });
   preparedAssistantResponses.set(handle, record); pendingAssistantResponses.add(record);
-  record.audio = getMagpieAudio(chunks[0], voiceConfig, reusable ? { cache: true } : { cache: false, signal: controller.signal });
+  record.audio = getMagpieAudio(chunks[0], voiceConfig, { cache: reusable, signal: controller.signal });
   // Synthesis may fail before the acknowledgment ends. Keep that same failure
   // for playback's existing fallback instead of issuing another remote request.
-  record.audio.catch(() => {});
+  record.audio.then(() => {
+    if (!acknowledgement || acknowledgement !== cancelAssistantAcknowledgement || record.released ||
+        isTtsMuted || ttsEngine !== 'magpie' || record.key !== nvidiaApiKey || Date.now() < magpieUnavailableUntil) return;
+    const voice = getSelectedNvidiaVoiceConfig();
+    if (voice.voiceName === record.voiceName && voice.languageCode === record.languageCode) {
+      acknowledgement.yieldToResult(signal);
+    }
+  }).catch(() => {});
   return handle;
 }
 
@@ -541,13 +625,16 @@ async function speakWithNvidiaTts(text, callback, { onStart, preparedSpeech } = 
   const token = ++magpieSpeechSequence;
   const requestSequence = speechRequestSequence;
   let interrupted = false;
+  const generation = new AbortController();
   let cancelGeneration;
-  const cancelled = new Promise(resolve => { cancelGeneration = () => { interrupted = true; resolve(null); }; });
+  const cancelled = new Promise(resolve => {
+    cancelGeneration = () => { interrupted = true; resolve(null); generation.abort(); };
+  });
   cancelAssistantSynthesis = cancelGeneration;
   const isCurrent = () => !interrupted && !prepared?.cancelled && token === magpieSpeechSequence && requestSequence === speechRequestSequence;
 
   const synthesize = chunk => {
-    const audio = getMagpieAudio(chunk, voiceConfig);
+    const audio = getMagpieAudio(chunk, voiceConfig, { signal: generation.signal });
     // Prefetch can fail while the previous chunk is still playing. Handle its
     // rejection now and let the ordered loop recover when it reaches the chunk.
     audio.catch(() => {});
@@ -575,7 +662,7 @@ async function speakWithNvidiaTts(text, callback, { onStart, preparedSpeech } = 
       if (!isCurrent()) return;
       if (cancelAssistantPlayback) cancelAssistantPlayback();
       try { synthesis.cancel(); } catch (_) {}
-      finishSpeaking();
+      finishSpeaking(false);
     });
     await speakWithWindowsTts(notice + chunks.slice(index).join(' '), finishSpeaking, { onStart });
     return false; // Preserve the Magpie cooldown after recovery.
@@ -596,6 +683,9 @@ async function speakWithNvidiaTts(text, callback, { onStart, preparedSpeech } = 
       blob = await Promise.race([pending, cancelled]);
     } catch (error) {
       if (!isCurrent()) return true;
+      // A reload can cancel the service before the renderer starts unloading.
+      // Never hand a cancelled utterance to the fallback voice.
+      if (error.name === 'AbortError') { stopAssistantSpeech(); return false; }
       if (index === 0) throw error; // let the Windows fallback take the whole reply
       return resumeWithWindows(index, error);
     }
@@ -625,6 +715,7 @@ async function speakWithNvidiaTts(text, callback, { onStart, preparedSpeech } = 
 
   return true;
   } finally {
+    generation.abort();
     prepared?.release();
     if (cancelAssistantSynthesis === cancelGeneration) cancelAssistantSynthesis = null;
   }
@@ -657,12 +748,13 @@ function speakWithWindowsTts(text, callback, { onStart } = {}) {
   const sequence = speechRequestSequence;
   return new Promise((resolve) => {
     let utterance;
-    let voiceTimer;
+    let voiceTimer, startTimer;
     let voiceListener;
     let settled = false;
     let playbackStarted = false;
     const cleanup = () => {
       clearTimeout(voiceTimer);
+      clearTimeout(startTimer);
       if (voiceListener) synthesis.removeEventListener('voiceschanged', voiceListener);
       voiceTimer = null;
       voiceListener = null;
@@ -708,6 +800,7 @@ function speakWithWindowsTts(text, callback, { onStart } = {}) {
       utterance.onstart = () => {
         if (settled || playbackStarted || sequence !== speechRequestSequence) return;
         playbackStarted = true;
+        clearTimeout(startTimer);
         try { onStart?.(); } catch (_) {}
       };
       utterance.onend = () => {
@@ -718,6 +811,18 @@ function speakWithWindowsTts(text, callback, { onStart } = {}) {
         console.error('[Olanga] Windows TTS error:', event.error || event);
         const interrupted = ['canceled', 'interrupted'].includes(event.error);
         finish(false, !interrupted);
+      };
+
+      const start = () => {
+        // The normal playback watchdog allows a long answer. Fail sooner if
+        // Windows never produces audio or a native error, without replaying it.
+        startTimer = setTimeout(() => {
+          if (settled || playbackStarted || sequence !== speechRequestSequence || synthesis.speaking) return;
+          utterance.onstart = utterance.onend = utterance.onerror = null;
+          try { synthesis.cancel(); } catch (_) {}
+          finish(false);
+        }, 4000);
+        synthesis.speak(utterance);
       };
 
       // Voices can load asynchronously on Windows; wait briefly if needed.
@@ -731,14 +836,14 @@ function speakWithWindowsTts(text, callback, { onStart } = {}) {
           try {
             const delayedVoice = pickWindowsVoice();
             if (delayedVoice) utterance.voice = delayedVoice;
-            synthesis.speak(utterance);
+            start();
           } catch (error) { fail(error); }
         };
         voiceListener = retry;
         synthesis.addEventListener('voiceschanged', retry, { once: true });
         voiceTimer = setTimeout(retry, 250);
       } else {
-        synthesis.speak(utterance);
+        start();
       }
     } catch (error) {
       fail(error);
@@ -805,10 +910,10 @@ async function speakResponseAndThen(text, callback, { onStart, preparedSpeech } 
   setState(State.SPEAKING);
   armSpeakingWatchdog(60000);
   try {
-    const completed = await speakWithSelectedEngine(text, () => {
+    const completed = await speakWithSelectedEngine(text, (ok = true) => {
       if (sequence !== speechRequestSequence) return;
       clearSpeakingWatchdog();
-      if (callback) callback();
+      if (ok && callback) callback();
       else setState(State.IDLE);
     }, { onStart, preparedSpeech });
     return { status: sequence !== speechRequestSequence || preparedSpeech && cancelledAssistantResponses.has(preparedSpeech) ? 'cancelled' : completed ? 'completed' : 'failed' };
@@ -817,8 +922,7 @@ async function speakResponseAndThen(text, callback, { onStart, preparedSpeech } 
     console.error('[Olanga] TTS failed:', err.message);
     clearSpeakingWatchdog();
     showError(err.message || 'TTS failed');
-    if (callback) callback();
-    else setState(State.IDLE);
+    setState(State.IDLE);
     return { status: 'failed' };
   } finally { discardPreparedAssistantSpeech(preparedSpeech); }
 }
@@ -876,17 +980,46 @@ function createSpeechStream({ onStart } = {}) {
     started = true;
     try { onStart?.(); } catch (_) {}
   };
-  const settle = value => { if (!settled) { settled = true; resolveDone(value); } };
+  const generation = new AbortController();
+  const settle = value => {
+    if (settled) return;
+    settled = true;
+    if (cancelAssistantSynthesis === interrupt) cancelAssistantSynthesis = null;
+    queue.length = 0;
+    if (!value) generation.abort();
+    resolveDone(value);
+  };
+  const interrupt = () => settle(false);
+  cancelAssistantSynthesis = interrupt;
+
+  // Always start the first sentence immediately. A fast reader can finish
+  // two short clips before a slow service returns the next one. Only open
+  // an extra slot after playback has freed one of the three network slots.
+  let slowestMs = 0;
+  function prepareAhead() {
+    if (useWindows || isTtsMuted || !current() || settled) return;
+    const limit = queue[0]?.shortBuffer ? 4 : 3;
+    for (let i = 0; i < Math.min(queue.length, limit); i++) {
+      const item = queue[i];
+      if (item.rejected) break;
+      if (item.audio) continue;
+      const sent = Date.now();
+      item.audio = getMagpieAudio(item.text, voiceConfig, { signal: generation.signal });
+      item.audio.then(blob => {
+        slowestMs = Math.max(slowestMs, Date.now() - sent);
+        // Magpie delivers mono 16-bit PCM at 22050 Hz with a 44-byte WAV header.
+        item.durationMs = Math.max(0, blob.size - 44) * 1000 / (22050 * 2);
+      }, () => { item.rejected = true; });
+    }
+  }
 
   const enqueue = sentences => {
     for (const sentence of sentences) {
       const text = sentence.replace(/[*_`#]+/g, '').trim();
       if (!text) continue;
-      const item = { text };
-      // Synthesis of later sentences overlaps playback of earlier ones.
-      if (!useWindows && !isTtsMuted) { item.audio = getMagpieAudio(text, voiceConfig); item.audio.catch(() => {}); }
-      queue.push(item);
+      queue.push({ text });
     }
+    prepareAhead();
     pump();
   };
 
@@ -897,10 +1030,19 @@ function createSpeechStream({ onStart } = {}) {
       try {
         const blob = await item.audio;
         if (!current()) return false;
-        return await playSpeechChunk(blob, { isFinal: false, onFinal() {}, onStart: playbackStart });
+        const rate = Number.isFinite(ttsRate) && ttsRate > 0 ? ttsRate : 1;
+        const ahead = (queue[1]?.durationMs ?? item.durationMs) + (queue[2]?.durationMs ?? item.durationMs);
+        const playback = playSpeechChunk(blob, { isFinal: false, onFinal() {}, onStart: playbackStart });
+        if (slowestMs > Math.max(250, ahead / rate)) {
+          item.shortBuffer = true;
+          prepareAhead();
+        }
+        return await playback;
       } catch (error) {
         if (!current()) return false;
+        if (error.name === 'AbortError') { stopAssistantSpeech(); return false; }
         useWindows = true;
+        generation.abort();
         magpieUnavailableUntil = Date.now() + MAGPIE_COOLDOWN_MS;
         console.warn('[Olanga] Continuing the streamed reply with Windows TTS:', error.message);
       }
@@ -911,25 +1053,25 @@ function createSpeechStream({ onStart } = {}) {
       try { synthesis.cancel(); } catch (_) {}
     });
     try { return await speakWithWindowsTts(item.text, () => {}, { onStart: playbackStart }); }
-    finally { clearSpeakingWatchdog(); }
+    finally { if (current()) clearSpeakingWatchdog(); }
   }
 
   async function pump() {
     if (pumping) return;
     pumping = true;
     try {
-      while (current() && !failed && queue.length) {
-        if (await speakItem(queue.shift()) !== true) {
+      while (current() && !settled && queue.length) {
+        if (await speakItem(queue[0]) !== true) {
           failed = current();
-          queue.length = 0;
           settle(false);
           break;
         }
+        queue.shift();
+        prepareAhead();
       }
     } catch (error) {
       console.warn('[Olanga] Streamed speech stopped:', error.message);
       failed = current();
-      queue.length = 0;
       settle(false);
     } finally { pumping = false; }
     if (!current()) settle(false);
@@ -996,7 +1138,7 @@ function pcmToWav(pcmBytes, sampleRate, numChannels, bitDepth) {
   const byteRate = sampleRate * numChannels * (bitDepth / 8);
   const blockAlign = numChannels * (bitDepth / 8);
   const dataSize = pcmBytes.length;
-  const buffer = new ArrayBuffer(44 + dataSize);
+  const buffer = new ArrayBuffer(44);
   const view = new DataView(buffer);
 
   function writeString(offset, string) {
@@ -1019,11 +1161,13 @@ function pcmToWav(pcmBytes, sampleRate, numChannels, bitDepth) {
   writeString(36, 'data');
   view.setUint32(40, dataSize, true);
 
-  new Uint8Array(buffer, 44).set(pcmBytes);
-  return new Blob([buffer], { type: 'audio/wav' });
+  // Blob snapshots the exact view. Keep just the header separate so large
+  // replies never need a second full-size PCM array before playback.
+  return new Blob([buffer, pcmBytes], { type: 'audio/wav' });
 }
 
 function decodeBase64ToUint8Array(base64Text) {
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64Text);
   const binary = atob(base64Text);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {

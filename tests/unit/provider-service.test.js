@@ -90,6 +90,171 @@ test('429 stops retrying when Google reports a daily quota or a longer wait, and
   assert.equal((await rotated.service.generate(request())).keyIndex, 1);
 });
 
+test('configured rotation releases an unused quota response before retrying without reading its body', async () => {
+  for (const streaming of [false, true]) {
+    let reads = 0, releases = 0;
+    const seen = [];
+    const h = fixture({
+      getCredentials: () => ({ keys: ['key-one', 'key-two'], rotation: true }),
+      fetchImpl: async (_url, _init, call) => {
+        if (call === 1) return { status: 429, body: {
+          getReader() { reads++; throw new Error('The quota details do not affect the next configured attempt'); },
+          cancel() { releases++; }
+        } };
+        assert.equal(releases, 1);
+        return streaming ? sse([part('Ready')]) : response('Ready');
+      }
+    });
+    const result = await h.service.generate(request(), streaming ? text => seen.push(text) : undefined);
+    assert.equal(result.text, 'Ready');
+    assert.equal(reads, 0);
+    assert.equal(releases, 1);
+    assert.equal(result.keyIndex, 1);
+    assert.deepEqual(seen, streaming ? ['Ready'] : []);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[0].init.body, h.calls[1].init.body);
+    assert.equal(h.service.status().active, 0);
+    assert.deepEqual(h.delays, []);
+  }
+});
+
+test('the last permitted attempt keeps the quota explanation even with more saved keys', async () => {
+  const h = fixture({
+    getCredentials: () => ({ keys: ['first-key', 'second-key', 'third-key', 'fourth-key'], rotation: true }),
+    fetchImpl: async (_url, _init, call) => call === 3
+      ? quota('GenerateRequestsPerDayPerProjectPerModel-FreeTier')
+      : new Response('quota', { status: 429 })
+  });
+  const result = await h.service.generate(request());
+  assert.equal(result.error.status, 429);
+  assert.match(result.error.message, /daily/i);
+  assert.equal(h.service.status().recent[0].rateLimit, 'daily');
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.delays, []);
+});
+
+test('a retry that cannot fit returns the provider error immediately and frees the slot', async () => {
+  for (const status of [429, 503]) {
+    let now = 20;
+    const h = fixture({
+      now: () => now,
+      fetchImpl: async () => {
+        now += status === 429 ? 600 : 1100;
+        return status === 429 ? quota('PerMinute', '1.4s') : new Response('busy', { status });
+      }
+    });
+    const result = await h.service.generate(request({ timeoutMs: 2000 }));
+    assert.equal(result.error.status, status);
+    if (status === 429) assert.equal(h.service.status().recent[0].retryMs, 1400);
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.delays, []);
+    assert.equal(h.service.status().active, 0);
+  }
+});
+
+test('late credential reads cannot dispatch a request and the same ID is reusable', async () => {
+  for (const stream of [false, true]) {
+    let now = 0;
+    const h = fixture({
+      now: () => now,
+      getCredentials: () => { now += 1000; return { keys: ['test-key'] }; },
+      fetchImpl: async () => stream ? sse([part('Ready')]) : response('Ready')
+    });
+    const seen = [];
+    const receive = stream ? delta => seen.push(delta) : null;
+    const late = await h.service.generate(request({ timeoutMs: 1000 }), receive);
+    assert.equal(h.calls.length, 0);
+    assert.equal(late.error.code, 'timeout');
+    assert.equal(h.service.status().recent[0].attempts, 0);
+    assert.equal(h.service.status().active, 0);
+    const fresh = await h.service.generate(request({ timeoutMs: 1001 }), receive);
+    assert.equal(fresh.text, 'Ready');
+    assert.deepEqual(seen, stream ? ['Ready'] : []);
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test('a response that arrives after the deadline is closed without reading', async () => {
+  for (const status of [200, 429, 503]) {
+    let now = 0, reads = 0, released = 0;
+    const h = fixture({
+      now: () => now,
+      fetchImpl: () => {
+        now += 1100;
+        return { status, ok: status === 200,
+          text() { reads++; return JSON.stringify(part('Late')); },
+          body: { cancel() { released++; } } };
+      }
+    });
+    const result = await h.service.generate(request({ timeoutMs: 1000 }));
+    assert.equal(reads, 0);
+    assert.equal(released, 1);
+    assert.equal(result.error.code, 'timeout');
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].init.signal.aborted, true);
+    assert.equal(h.service.status().active, 0);
+  }
+});
+
+test('late body data cannot reach the caller while the timeout callback is queued', async () => {
+  for (const stream of [false, true]) {
+    let now = 0, cancelled = 0, reads = 0;
+    const late = new Response(new ReadableStream({
+      pull(controller) {
+        if (++reads > 1) return controller.close();
+        now = 1001;
+        const text = JSON.stringify(part('Late'));
+        controller.enqueue(new TextEncoder().encode(stream ? 'data: ' + text + '\n\ndata: [DONE]\n\n' : text));
+      },
+      cancel() { cancelled++; }
+    }, { highWaterMark: 0 }));
+    const h = fixture({ now: () => now, fetchImpl: async () => late });
+    const seen = [];
+    const result = await h.service.generate(request({ timeoutMs: 1000 }), stream ? t => seen.push(t) : null);
+    assert.equal(result.error.code, 'timeout');
+    assert.deepEqual(seen, []);
+    assert.equal(cancelled, 1);
+    assert.equal(late.body.locked, false);
+    assert.equal(h.service.status().active, 0);
+  }
+});
+
+test('a busy stream consumer cannot receive expired deltas buffered in the same packet', async () => {
+  let now = 0;
+  const h = fixture({
+    now: () => now,
+    fetchImpl: async () => sse([part('On time'), part('Expired')], { split: 4096 })
+  });
+  const seen = [];
+  const result = await h.service.generate(request({ timeoutMs: 1000 }), text => { seen.push(text); now += 1010; });
+  assert.deepEqual(seen, ['On time']);
+  assert.equal(result.error.code, 'timeout');
+  assert.equal(h.service.status().active, 0);
+});
+
+test('a delayed event loop cannot start another provider call after the retry deadline', async () => {
+  let now = 30;
+  const h = fixture({
+    now: () => now, sleep: async ms => { assert.equal(ms, 1000); now += 3000; },
+    fetchImpl: async () => new Response('busy', { status: 503 })
+  });
+  const result = await h.service.generate(request({ timeoutMs: 2500 }));
+  assert.equal(result.error.status, 503);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.service.status().active, 0);
+});
+
+test('Stop during disposal of a quota response cancels the pending retry', async () => {
+  const h = fixture({
+    getCredentials: () => ({ keys: ['first-key', 'second-key'], rotation: true }),
+    fetchImpl: async () => ({ status: 429, body: { cancel() { h.service.cancel('test-request'); } } })
+  });
+  const result = await h.service.generate(request());
+  assert.equal(result.error.name, 'AbortError');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.service.status().active, 0);
+});
+
 test('a stalled 429 body cannot hold a request past its timeout', async () => {
   let cancelled = 0;
   const stalled = new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 429 });
@@ -130,6 +295,92 @@ test('missing or unreadable saved credentials fail before HTTP', async () => {
     assert.ok(!result.error.message.includes('secret path'));
     assert.equal(h.calls.length, 0);
   }
+});
+
+test('reloading releases only that document’s slots and ignores its late transport callbacks', async t => {
+  const page = {}, other = {}, open = [], disposed = [];
+  const h = fixture({ fetchImpl: (_, init) => new Promise(resolve => open.push({ resolve, signal: init.signal })) });
+  t.after(() => h.service.dispose());
+  const send = (i, owner) => h.service.generate(request({ requestId: 'op-' + i }), null, owner);
+  const first = Array.from({ length: LIMITS.concurrency - 1 }, (_, i) => send(i, page));
+  const last = send(7, other);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.service.status().active, LIMITS.concurrency);
+  h.service.cancelOwner(page);
+  assert.equal(h.service.status().active, 1);
+  const retry = send(0, other);
+  for (const pending of first) assert.equal((await pending).error.code, 'cancelled');
+  assert.equal(h.service.status().active, 2);
+  assert.equal(h.service.cancel('op-0', page).cancelled, false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(open.length, first.length + 2);
+  for (const [index, item] of open.entries()) {
+    assert.equal(item.signal.aborted, index < first.length);
+    if (item.signal.aborted) item.resolve({ body: { cancel() { disposed.push(index); } } });
+    else item.resolve(response('Ready.'));
+  }
+  assert.equal((await retry).text, 'Ready.');
+  assert.equal((await last).text, 'Ready.');
+  assert.equal(disposed.length, first.length);
+  const state = h.service.status();
+  assert.equal(state.active, 0);
+  assert.equal(state.totals.cancelled, first.length);
+  assert.equal(state.totals.succeeded, 2);
+});
+
+test('cancelling one stalled generation frees capacity before its replacement arrives', async t => {
+  const page = {};
+  const h = fixture({ getCredentials: () => new Promise(() => {}) });
+  t.after(() => h.service.dispose());
+  const first = h.service.generate(request(), null, page);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.service.cancel('test-request', page).cancelled, true);
+  assert.equal(h.service.status().active, 0);
+  const next = h.service.generate(request(), null, page);
+  assert.equal((await first).error.code, 'cancelled');
+  assert.equal(h.service.status().active, 1);
+  h.service.cancelOwner(page);
+  assert.equal((await next).error.code, 'cancelled');
+  assert.equal(h.calls.length, 0);
+});
+
+test('connection warmup is anonymous, throttled, and cancelled on reload or shutdown', async t => {
+  let now = 0, reads = 0, released = 0;
+  const page = {}, held = [];
+  const h = fixture({ now: () => now, getCredentials: () => { reads++; },
+    fetchImpl: () => new Promise(resolve => held.push(() => resolve({ body: { cancel() { released++; } } }))) });
+  t.after(() => h.service.dispose());
+  h.service.warm(page);
+  h.service.warm(page);
+  assert.equal(h.calls.length, 1);
+  const { url, init } = h.calls[0];
+  assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models');
+  assert.equal(init.method, 'HEAD');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.headers, undefined);
+  assert.equal(init.body, undefined);
+  h.service.cancelOwner({});
+  assert.equal(init.signal.aborted, false);
+  h.service.cancelOwner(page);
+  assert.equal(init.signal.aborted, true);
+  now = 14999;
+  h.service.warm(page);
+  assert.equal(h.calls.length, 1);
+  now++;
+  h.service.warm(page);
+  assert.equal(h.calls.length, 2);
+  held[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  h.service.dispose();
+  assert.equal(h.calls[1].init.signal.aborted, true);
+  held[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  now += 20000;
+  h.service.warm(page);
+  assert.equal(h.calls.length, 2);
+  assert.equal(reads, 0);
+  assert.equal(released, 2);
+  assert.equal(h.service.status().totals.requests, 0);
 });
 
 test('abort settles a stalled HTTP call, releases concurrency and rejects late replies', async () => {
@@ -259,6 +510,108 @@ function sse(events, { split = 7, hold = false } = {}) {
 }
 const part = (text, extra = {}) => ({ candidates: [{ content: { parts: [{ text, ...extra }] } }] });
 
+test('response cancellation cost stays constant as the same bytes arrive in smaller chunks', async () => {
+  for (const stream of [false, true]) {
+    const data = JSON.stringify(part('Text split across packets ✓'));
+    const bytes = new TextEncoder().encode(stream ? 'data: ' + data + '\n\n' : data);
+    const counts = [];
+    for (const width of [bytes.length, 1]) {
+      let offset = 0, attached = 0;
+      const active = new Set();
+      const h = fixture({ fetchImpl: (_url, { signal }) => {
+        const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+        // The credential lookup can finish detaching an earlier listener here.
+        signal.addEventListener = (type, listener, options) => {
+          active.add(listener);
+          attached++;
+          add(type, listener, options);
+        };
+        signal.removeEventListener = (type, listener, options) => {
+          active.delete(listener);
+          remove(type, listener, options);
+        };
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (offset >= bytes.length) return controller.close();
+            controller.enqueue(bytes.subarray(offset, offset + width));
+            offset += width;
+          }
+        }));
+      } });
+      const out = await h.service.generate(request(), stream ? () => {} : null);
+      assert.equal(out.text, 'Text split across packets ✓');
+      assert.equal(active.size, 0);
+      counts.push(attached);
+    }
+    assert.equal(counts[1], counts[0]);
+  }
+});
+
+test('a cancelled body reader cannot publish late data into another request with the same ID', async () => {
+  for (const stream of [false, true]) {
+    const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+    let reads = 0, released = 0, closed = 0;
+    const reader = {
+      read() { reads++; started.resolve(); return delayed.promise; },
+      cancel() { closed++; return new Promise(() => {}); },
+      releaseLock() { released++; }
+    };
+    const h = fixture({ fetchImpl: (_url, _init, call) => call === 1
+      ? { ok: true, status: 200, body: { getReader: () => reader } }
+      : stream ? sse([part('Fresh')]) : response('Fresh') });
+    const seen = [], receive = stream ? text => seen.push(text) : null;
+    const first = h.service.generate(request(), receive);
+    await started.promise;
+    assert.equal(h.service.cancel('test-request').cancelled, true);
+    const next = h.service.generate(request(), receive);
+    assert.equal((await first).error.code, 'cancelled');
+    assert.equal(closed, 1);
+    assert.equal(released, 1);
+    delayed.resolve({ done: false, value: new TextEncoder().encode('data: ' + JSON.stringify(part('Late')) + '\n\n') });
+    assert.equal((await next).text, 'Fresh');
+    assert.equal(reads, 1);
+    assert.deepEqual(seen, stream ? ['Fresh'] : []);
+    assert.equal(h.service.status().active, 0);
+  }
+});
+
+test('multi-line data survives mixed line endings, even with one byte per read', async () => {
+  const bytes = new TextEncoder().encode(
+    ': keep-alive\r\ndata: {"candidates":\rdata: [{"content":{"parts":[{"text":"café "}]}}]}\r\n\n'
+    + 'data:' + JSON.stringify(part('ready')) + '\r\rdata: [DONE]\n\n'
+    + 'data: invalid trailing packet\n\n'
+  );
+  for (const step of [1, 13, bytes.length]) {
+    const h = fixture({ fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += step) controller.enqueue(bytes.subarray(i, i + step));
+        controller.close();
+      }
+    })) });
+    const deltas = [];
+    const result = await h.service.generate(request(), delta => deltas.push(delta));
+    assert.deepEqual(deltas, ['café ', 'ready']);
+    assert.equal(result.text, 'café ready');
+    h.service.dispose();
+  }
+});
+
+test('streaming and ordinary replies keep spaces between visible parts and skip hidden parts', async () => {
+  const parts = [
+    null, { text: '  First ' }, { thought: true, text: 'private' }, { text: 42 },
+    { text: 'line.\n' }, {}, { text: 'Second line.  ' }
+  ];
+  const data = { candidates: [{ content: { parts } }] };
+  const h = fixture({ fetchImpl: async (_url, _init, call) => call === 1 ? response('', data) : sse([data]) });
+  const ordinary = await h.service.generate(request());
+  const deltas = [];
+  const streamed = await h.service.generate(request(), delta => deltas.push(delta));
+  assert.equal(ordinary.text, 'First line.\nSecond line.');
+  assert.equal(streamed.text, ordinary.text);
+  assert.deepEqual(deltas, ['  First line.\nSecond line.  ']);
+  h.service.dispose();
+});
+
 test('streamed replies deliver ordered text without thoughts and keep usage accounting', async () => {
   const events = [part('private plan', { thought: true }), part('Canberra is '), part('the capital — café. '), { candidates: [{ content: { parts: [{ text: 'Anything else?' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 9, totalTokenCount: 49 } }];
   const h = fixture({ fetchImpl: async () => sse(events) });
@@ -270,6 +623,85 @@ test('streamed replies deliver ordered text without thoughts and keep usage acco
   assert.equal(h.calls[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:streamGenerateContent?alt=sse');
   assert.equal(h.service.status().totals.inputTokens, 40);
   assert.ok(!deltas.join('').includes('private plan'));
+});
+
+test('stream completion releases an open connection immediately and ignores any subsequent packets', async () => {
+  for (const ending of ['\n', '\r\n', '\r']) {
+    const packet = [': heartbeat', 'event: message', 'data: {"candidates":',
+      'data: [{"content":{"parts":[{"text":"Ready ☀"}]},"finishReason":"MAX_TOKENS"}]}', '',
+      'data: {"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}}', '',
+      'data: [DONE]', '', ''].join(ending);
+    for (const split of [1, 7, 1024]) {
+      const raw = new TextEncoder().encode(packet);
+      let offset = 0, cancelled = 0, released = 0;
+      const reader = {
+        async read() {
+          if (offset >= raw.length) throw new Error('A completed response must not block waiting for another byte.');
+          const start = offset;
+          offset += split;
+          return { done: false, value: raw.subarray(start, offset) };
+        },
+        cancel() { cancelled++; },
+        releaseLock() { released++; }
+      };
+      const h = fixture({ fetchImpl: async () => ({ ok: true, status: 200, body: { getReader: () => reader } }) });
+      const seen = [];
+      const result = await h.service.generate(request(), delta => seen.push(delta));
+      assert.deepEqual(seen, ['Ready ☀']);
+      assert.equal(result.ok, true);
+      assert.equal(result.truncated, true);
+      assert.equal(result.usage.inputTokens, 12);
+      assert.equal(result.usage.outputTokens, 3);
+      assert.equal(h.service.status().active, 0);
+      assert.equal(cancelled, 1);
+      assert.equal(released, 1);
+    }
+  }
+  const h = fixture({ fetchImpl: async () => new Response('data: ' + JSON.stringify(part('[DONE]')) +
+    '\n\ndata: [DONE]\n\ndata: ' + JSON.stringify(part('after')) + '\n\n') });
+  const seen = [];
+  assert.equal((await h.service.generate(request(), delta => seen.push(delta))).text, '[DONE]');
+  assert.deepEqual(seen, ['[DONE]']);
+});
+
+test('cancellation at a sentence boundary suppresses later deltas in the same network packet', async () => {
+  const h = fixture({ fetchImpl: async () => sse([part('First.'), part('Second.'), part('Third.')], { split: 4096 }) });
+  const seen = [];
+  const result = await h.service.generate(request(), delta => {
+    seen.push(delta);
+    h.service.cancel('test-request');
+  });
+  assert.deepEqual(seen, ['First.']);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.name, 'AbortError');
+  assert.equal(h.service.status().active, 0);
+  assert.equal(h.calls.length, 1);
+});
+
+test('streamed replies reject an oversized length before locking the body', async () => {
+  let reads = 0, cancelled = false;
+  const h = fixture({ fetchImpl: async () => ({
+    status: 200, ok: true, headers: new Headers({ 'content-length': String(LIMITS.responseBytes + 1) }),
+    body: { getReader() { reads++; }, cancel() { cancelled = true; } }
+  }) });
+  const result = await h.service.generate(request(), () => {});
+  assert.equal(result.error.code, 'invalid-response');
+  assert.equal(reads, 0);
+  assert.equal(cancelled, true);
+});
+
+test('split and unterminated events preserve the received words through end of stream', async () => {
+  const long = 'ü漢🙂'.repeat(1300);
+  const raw = new TextEncoder().encode(': ping\r\n\r\ndata: ' + JSON.stringify(part(long)) + '\n\ndata:' + JSON.stringify(part(' last')));
+  const h = fixture({ fetchImpl: async () => new Response(new ReadableStream({
+    start(controller) {
+      for (let offset = 0; offset < raw.length; offset += 13) controller.enqueue(raw.subarray(offset, offset + 13));
+      controller.close();
+    }
+  })) });
+  const seen = [];
+  assert.equal((await h.service.generate(request(), delta => seen.push(delta))).text, long + ' last');
+  assert.deepEqual(seen, [long, ' last']);
 });
 
 test('streams retry only before text arrives and report cancellation, errors, size and length stops', async () => {

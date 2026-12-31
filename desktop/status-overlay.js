@@ -88,6 +88,7 @@ function pointerTarget(point, geometry, menuOpen, hovered = false, orbVisible = 
   const y = point.y - (orb.y + orb.height / 2);
   if (orbVisible && x * x + y * y <= radius * radius) return 'orb';
   if (menuOpen && inRoundedRectangle(point, geometry.menu, 12)) return 'menu';
+  if (!menuOpen && inRoundedRectangle(point, geometry.reply, 14)) return 'reply';
   if (inRoundedRectangle(point, geometry.timerHandle, 8)) return 'timers-handle';
   if (!geometry.timerTucked && inRoundedRectangle(point, geometry.timerVisible, 12)) return 'timers';
   if (inRoundedRectangle(point, geometry.sportsHandle, 8)) return 'sports-handle';
@@ -109,10 +110,12 @@ function bottomTaskbarRegion({ bounds, workArea }) {
   return { left: bounds.x, right: bounds.x + bounds.width, bottom, enter, leave };
 }
 
-function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platform = process.platform, onOpenApp, onQuickAction, onSportsActive, onSportsRefresh, onSportsSettings, onTimersSettings, onOpenTimers }) {
+function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platform = process.platform, onOpenApp, onQuickAction, onQuietCommand, onQuietStop, onSportsActive, onSportsRefresh, onSportsSettings, onTimersSettings, onOpenTimers }) {
   let window = null;
   let state = 'idle';
-  let mode = statusLight.DEFAULT_MODE;
+  let mode = null; // Use the default visual state until the renderer sends its saved mode.
+  let managed = false;
+  let releaseTimer = null;
   let size = statusLight.DEFAULT_SIZE;
   let slots = quickActions.normalizeQuickActions();
   let sports = { enabled: false };
@@ -126,6 +129,10 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
   let timerDrag = null;
   let ready = false;
   let menuOpen = false;
+  let quietEnabled = false;
+  let reply = null;
+  let replyTimer = null;
+  let replySequence = 0;
   let hovered = false;
   let ignoringMouse = true;
   let hiddenUntil = 0;
@@ -139,6 +146,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
   let outsideSince = 0;
   let lastRaise = 0;
   let lastPointer = null;
+  let pointerBounds = null;
   let disposed = false;
   let screenListenersRegistered = false;
   let lastSnapshot = '';
@@ -155,7 +163,51 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     if (sportsSelected() || timersSelected()) return;
     selectedCard = timersShown() ? 'timers' : sportsShown() ? 'sports' : null;
   }
-  function eligibleToShow() { return !suspended && !mainWindowActive && Date.now() >= hiddenUntil && (sportsShown() || timersShown() || visibleState() !== 'off'); }
+  function eligibleToShow() { return !suspended && !mainWindowActive && Date.now() >= hiddenUntil && (reply !== null || sportsShown() || timersShown() || visibleState() !== 'off'); }
+  function clearReply() {
+    clearTimeout(replyTimer);
+    replyTimer = null;
+    reply = null;
+  }
+  function expireReply(delay) {
+    clearTimeout(replyTimer);
+    replyTimer = setTimeout(() => {
+      if (!reply || !alive()) return;
+      if (reply.pending) {
+        showReply('Open Olanga to check this request before trying again.', { review: true });
+        return;
+      }
+      // Never remove the input as someone is reading or composing a reply.
+      if (window.isFocused() || (!ignoringMouse && !menuOpen)) return expireReply(10000);
+      clearReply();
+      syncVisibility();
+    }, delay);
+    replyTimer.unref?.();
+  }
+  function showReply(text, { review = false, pending = false, compose = false } = {}) {
+    if (!quietEnabled || mainWindowActive || suspended || Date.now() < hiddenUntil) return;
+    reply = { id: ++replySequence, text, review, pending, compose };
+    expireReply(pending ? 125000 : Math.min(60000, 18000 + text.length * 40));
+    syncVisibility();
+  }
+  function setQuietReply(value) {
+    if (disposed || typeof value?.enabled !== 'boolean') return;
+    if (value.progressFor !== undefined) {
+      if (!quietEnabled || !value.enabled || !reply?.pending || reply.stopping || reply.id !== value.progressFor) return;
+      const text = typeof value.text === 'string' ? value.text.trim().slice(0, 180) : '';
+      if (!text || text === reply.text) return;
+      reply.text = text;
+      expireReply(125000);
+      snapshot();
+      return;
+    }
+    quietEnabled = value.enabled;
+    const text = typeof value.text === 'string' ? value.text.slice(0, 12000).trim() : '';
+    if (!quietEnabled || !text) {
+      clearReply();
+      syncVisibility();
+    } else showReply(text, { review: value.review === true });
+  }
   function shouldShow() { return eligibleToShow() && !yieldingToTaskbar; }
 
   function cursorAtTaskbar(cursor) {
@@ -165,16 +217,25 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       cursor.y >= (yieldingToTaskbar ? leave : enter);
   }
 
-  function getGeometry() {
-    const bounds = window.getBounds();
-    return overlayGeometry(bounds.width, bounds.height, size, sportsSelected(), sportsOffset,
+  function getGeometry(bounds = window.getBounds()) {
+    const geometry = overlayGeometry(bounds.width, bounds.height, size, sportsSelected(), sportsOffset,
       timersSelected() ? { mode: timerMode, count: timers.timers.length, dragHeight: timerDrag?.height } : null);
+    if (reply && !menuOpen) {
+      const box = geometry.menu;
+      const lines = reply.text.split('\n').reduce((count, line) => count + Math.max(1, Math.ceil(line.length / 32)), 0);
+      // Keep the Stop control in one place when the step label changes.
+      const height = Math.min(box.height, reply.pending ? 149 : Math.min(218, 109 + 20 * lines));
+      const bottom = Math.min(geometry.orb.y, geometry.timers?.y ?? Infinity, geometry.sportsVisible?.y ?? Infinity);
+      geometry.reply = { x: box.x, y: bottom - MENU_GAP - height, width: box.width, height };
+    }
+    return geometry;
   }
 
   function snapshot() {
     if (!alive() || !ready) return;
     const value = {
       state: visibleState(), menuOpen, hovered, reducedMotion, geometry: getGeometry(),
+      quietEnabled, hasQuietReply: !!reply, reply: shouldShow() && !menuOpen ? reply : null,
       sports,
       timers,
       companion: { selected: selectedCard, hasSports: sportsShown(), hasTimers: timersShown() },
@@ -287,7 +348,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     } else if (pollTimer === null) {
       // A hidden window gets no pointer events. This same poll also detects
       // leaving the taskbar, and stops when another rule hides the overlay.
-      pollTimer = setInterval(updatePointer, 50);
+      pollTimer = setInterval(() => updatePointer(true), 50);
       pollTimer.unref?.();
     }
   }
@@ -318,7 +379,39 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     updatePointer();
   }
 
+  // A transparent BrowserWindow still owns a renderer while hidden. Keep
+  // enabled features warm, even when Home, the taskbar or a temporary hide
+  // suppresses the window. Only release it when every feature is disabled.
+  function needsRenderer() {
+    return quietEnabled || sports.enabled || timers.enabled ||
+      (mode === null ? state !== 'idle' : mode !== 'off');
+  }
+
+  function manageRenderer() {
+    if (!managed || disposed) return;
+    if (needsRenderer()) {
+      clearTimeout(releaseTimer);
+      releaseTimer = null;
+      if (!alive()) create();
+    } else if (alive() && releaseTimer === null) {
+      // Cycling light modes and restoring preferences can briefly visit Off.
+      const retiring = window;
+      releaseTimer = setTimeout(() => {
+        releaseTimer = null;
+        if (!disposed && window === retiring && alive() && !needsRenderer()) retiring.destroy();
+      }, 10000);
+      releaseTimer.unref?.();
+    }
+  }
+
+  function start() {
+    if (disposed) throw new Error('Status overlay controller has been destroyed.');
+    managed = true;
+    syncVisibility();
+  }
+
   function syncVisibility(cursor) {
+    manageRenderer();
     if (!alive() || !ready) { syncSportsActive(); return; }
     if (eligibleToShow()) {
       cursor ??= screen.getCursorScreenPoint();
@@ -364,7 +457,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     syncSportsActive();
   }
 
-  function updatePointer() {
+  function updatePointer(poll = false) {
     if (!alive() || !ready || !eligibleToShow()) {
       setMouseIgnored(true);
       return;
@@ -374,15 +467,32 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       syncVisibility(cursor);
       return;
     }
-    if (window.isVisible() && !yieldingToTaskbar) updateHitTesting(cursor);
+    if (yieldingToTaskbar) return;
+    if (poll && platform === 'win32' && !outsideSince && !timerDrag && !sportsDrag) {
+      if (lastPointer?.x === cursor.x && lastPointer?.y === cursor.y) return;
+      // Always sample the taskbar above. While the user works elsewhere a
+      // click-through window needs no native bounds read or card layout.
+      if (ignoringMouse && !hovered && !menuOpen && pointerBounds &&
+          !inRoundedRectangle(cursor, pointerBounds, 0)) {
+        lastPointer = cursor;
+        return;
+      }
+    }
+    if (!window.isVisible()) return;
+    updateHitTesting(cursor);
+  }
+
+  function invalidatePointerBounds() {
+    pointerBounds = lastPointer = null;
   }
 
   function updateHitTesting(cursor) {
     updateSportsDrag(cursor);
     updateTimerDrag(cursor);
     const bounds = window.getBounds();
+    pointerBounds = bounds;
     const point = { x: cursor.x - bounds.x, y: cursor.y - bounds.y };
-    const target = pointerTarget(point, getGeometry(), menuOpen, hovered, visibleState() !== 'off');
+    const target = pointerTarget(point, getGeometry(bounds), menuOpen, hovered, visibleState() !== 'off');
     setMouseIgnored(!sportsDrag && !timerDrag && !target);
     const nextHover = target === 'orb';
     if (nextHover !== hovered) {
@@ -428,6 +538,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       if (menuOpen) closeMenu();
       else {
         menuOpen = true;
+        lastPointer = null;
         outsideSince = 0;
         window.focus();
         raise();
@@ -435,6 +546,39 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
         updatePointer();
       }
       return;
+    }
+    if (action.type === 'compose' && menuOpen && quietEnabled) {
+      menuOpen = false;
+      outsideSince = 0;
+      if (reply) {
+        reply.compose = !reply.pending && !reply.review;
+        syncVisibility();
+        reply.compose = false;
+      }
+      else showReply('What can I help with?', { compose: true });
+      return;
+    }
+    if (reply && !menuOpen && action.id === reply.id) {
+      if (action.type === 'reply-dismiss' || action.type === 'reply-open') {
+        clearReply();
+        syncVisibility();
+        if (action.type === 'reply-open') onOpenApp?.();
+        else if (window.isFocused()) window.blur();
+        return;
+      }
+      if (action.type === 'reply-stop' && reply.pending && !reply.stopping && window.isFocused() && onQuietStop) {
+        reply.stopping = true;
+        reply.text = 'Stopping…';
+        snapshot();
+        onQuietStop(reply.id);
+        return;
+      }
+      if (action.type === 'reply-send' && !reply.pending && !reply.review && window.isFocused()) {
+        if (typeof action.text !== 'string' || action.text.length > 1000 || !action.text.trim() || /[\x00-\x08\x0b-\x1f]/.test(action.text)) return;
+        showReply('Working on it…', { pending: true });
+        if (reply?.pending) onQuietCommand?.(action.text.trim(), reply.id);
+        return;
+      }
     }
     if (action.type === 'close') { finishSportsDrag(true); finishTimerDrag(true); return closeMenu(); }
     if (action.type === 'companion-select') {
@@ -511,6 +655,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       if (typeof action.duration !== 'string' || !Object.hasOwn(HIDE_DURATIONS, action.duration)) return;
       const duration = HIDE_DURATIONS[action.duration];
       hiddenUntil = Date.now() + duration;
+      clearReply();
       clearTimeout(hiddenTimer);
       syncVisibility();
       hiddenTimer = setTimeout(() => { hiddenUntil = 0; syncVisibility(); }, duration);
@@ -551,7 +696,11 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
         partition: 'olanga-side-light', zoomFactor: 1
       }
     });
+    const instance = window;
     window.setMenuBarVisibility(false);
+    // Windows can move a non-movable window when displays or DPI change.
+    window.on('move', invalidatePointerBounds);
+    window.on('resize', invalidatePointerBounds);
     // On Windows 'floating' sits above apps but below the taskbar. moveTop()
     // would undo that ordering when Start or a shell flyout is open.
     window.setAlwaysOnTop(true, platform === 'win32' ? 'floating' : 'screen-saver');
@@ -559,6 +708,8 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     window.webContents.on('render-process-gone', () => {
+      if (window !== instance) return;
+      clearReply();
       cancelSportsDrag();
       cancelTimerDrag();
       ready = false;
@@ -570,9 +721,16 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
     });
     window.on('blur', () => {
       // A queued blur may arrive after a new click has already reactivated us.
-      if (alive() && !window.isFocused()) { finishSportsDrag(true); finishTimerDrag(true); closeMenu(); }
+      if (window === instance && alive() && !window.isFocused()) { finishSportsDrag(true); finishTimerDrag(true); closeMenu(); }
     });
     window.on('closed', () => {
+      if (window !== instance) return;
+      clearTimeout(releaseTimer);
+      releaseTimer = null;
+      lastPointer = pointerBounds = null;
+      yieldingToTaskbar = false;
+      outsideSince = 0;
+      clearReply();
       cancelSportsDrag();
       cancelTimerDrag();
       window = null;
@@ -589,7 +747,9 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
   }
 
   function destroy() {
+    clearReply();
     disposed = true;
+    clearTimeout(releaseTimer);
     cancelSportsDrag();
     cancelTimerDrag();
     syncSportsActive();
@@ -606,7 +766,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
 
   ipcMain.on(ACTION_CHANNEL, handleAction);
   return {
-    create, destroy, position,
+    start, create, destroy, position, setQuietReply,
     getWindow: () => alive() ? window : null,
     setState: (value) => { state = statusLight.normalizeState(value); syncVisibility(); },
     setMode: (value) => { mode = statusLight.normalizeMode(value); syncVisibility(); },
@@ -628,6 +788,7 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       if (disposed) return;
       const previousCard = selectedCard;
       const previousCount = timers.timers.length;
+      const wasEnabled = timers.enabled;
       const wasShown = timersShown();
       timers = timerOverlay.normalizeSnapshot(value);
       selectAvailableCard();
@@ -635,10 +796,15 @@ function createStatusOverlay({ BrowserWindow, ipcMain, screen, basePath, platfor
       if (previousCard !== selectedCard || previousCount !== timers.timers.length || wasShown !== timersShown()) {
         position();
         syncVisibility();
-      } else snapshot();
+      } else {
+        // An empty timer preference affects the renderer's lifetime, not
+        // the placement of a live score card the user may be dragging.
+        if (wasEnabled !== timers.enabled) manageRenderer();
+        snapshot();
+      }
     },
     setReducedMotion: (value) => { if (typeof value === 'boolean') { reducedMotion = value; snapshot(); } },
-    setMainWindowActive: (value) => { if (typeof value === 'boolean') { mainWindowActive = value; syncVisibility(); } },
+    setMainWindowActive: (value) => { if (typeof value === 'boolean') { mainWindowActive = value; if (value) clearReply(); syncVisibility(); } },
     setSuspended: (value) => { suspended = value === true; syncVisibility(); }
   };
 }

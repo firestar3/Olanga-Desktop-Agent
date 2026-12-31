@@ -21,7 +21,7 @@ assert.ok(binding, 'production visibility and focus event bindings are available
 const plain = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 
-function fixture() {
+function fixture(statusHost = null) {
   const workers = [], actions = [], overlay = [], messages = [];
   const state = { visible: true, minimized: false, focused: true, destroyed: false, contentsDestroyed: false };
   const window = new EventEmitter();
@@ -31,7 +31,7 @@ function fixture() {
     webContents: { isDestroyed: () => state.contentsDestroyed, send: (channel, payload) => messages.push({ channel, payload: plain(payload) }) }
   });
   const context = vm.createContext({
-    Promise, sportsSystemAwake: true,
+    Promise, sportsSystemAwake: true, statusHost,
     statusOverlay: { setMainWindowActive: value => overlay.push(value) },
     mediaController: { execute: payload => { actions.push(payload); throw Error('An observation must never use the action worker'); } },
     createMediaController: options => {
@@ -56,7 +56,7 @@ test('media observations coalesce, use STATUS only, and never occupy the action 
   const first = f.api.read(), second = f.api.read();
   assert.equal(first, second);
   assert.equal(f.workers.length, 1);
-  assert.deepEqual(f.workers[0].options, { timeoutMs: 5000 });
+  assert.deepEqual(f.workers[0].options, { timeoutMs: 5000, statusHost: null });
   assert.deepEqual(f.workers[0].requests.map(request => request.payload), [{ action: 'STATUS', spotifyOnly: true }]);
   assert.deepEqual(f.actions, []);
   const receipt = { ok: true, verified: true, status: 'Playing', title: 'Fixture song', message: 'Current media session' };
@@ -67,6 +67,18 @@ test('media observations coalesce, use STATUS only, and never occupy the action 
   assert.equal(f.workers.length, 1, 'success reuses the read-only worker');
   assert.equal(f.workers[0].requests.length, 2);
   f.workers[0].requests[1].resolve(receipt); await next;
+});
+
+test('the packaged read-only observer is sent only the fixed Spotify status query', async () => {
+  const f = fixture('test-resources/Olanga.SpotifyStatus.exe');
+  const read = f.api.read();
+  assert.deepEqual(f.workers[0].options, { timeoutMs: 5000, statusHost: 'test-resources/Olanga.SpotifyStatus.exe' });
+  assert.deepEqual(f.workers[0].requests[0].payload, { action: 'STATUS', spotifyOnly: true });
+  assert.deepEqual(f.actions, []);
+  f.workers[0].requests[0].resolve({ ok: true });
+  await read;
+  f.api.stop();
+  assert.equal(f.workers[0].disposals, 1);
 });
 
 test('hidden, minimized, destroyed, absent and sleeping windows cannot create a media worker', async () => {

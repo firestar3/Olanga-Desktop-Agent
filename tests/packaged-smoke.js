@@ -9,12 +9,19 @@ const { isDeepStrictEqual } = require('node:util');
 const updateLaunchArguments = process.argv.slice(2).filter(value => value.startsWith('--update-launch'));
 assert.ok(updateLaunchArguments.length <= 1 && updateLaunchArguments.every(value => /^--update-launch=(updated|recovery)$/.test(value)), 'Use --update-launch=updated or --update-launch=recovery');
 const updateLaunch = updateLaunchArguments[0]?.split('=')[1] || null;
-const reportName = updateLaunch ? `packaged-smoke-${updateLaunch}` : 'packaged-smoke';
+const preview = process.argv.includes('--preview') || process.env.OLANGA_EXPECT_PREVIEW === '1';
+assert.ok(!preview || !updateLaunch, 'Previews do not install updates');
+const reportName = preview ? 'preview-smoke' : updateLaunch ? `packaged-smoke-${updateLaunch}` : 'packaged-smoke';
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'build', 'qa');
 fs.mkdirSync(output, { recursive: true });
 const profile = fs.mkdtempSync(path.join(output, 'packaged-profile-'));
-const executable = path.join(path.resolve(root, process.env.OLANGA_BUILD_DIR || 'dist'), 'win-unpacked', 'Olanga.exe');
+const executable = path.join(path.resolve(root, process.env.OLANGA_BUILD_DIR || (preview ? 'build/preview' : 'dist')), 'win-unpacked', 'Olanga.exe');
+if (preview) {
+  const archive = path.join(path.dirname(executable), 'resources', 'app.asar');
+  const metadata = JSON.parse(require('@electron/asar').extractFile(archive, 'package.json'));
+  assert.equal(metadata.olangaChannel, 'preview', 'Only a preview build can use the preview smoke test');
+}
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const report = { passed: false, version: require('../package.json').version, isolatedProfile: profile, launchMode: updateLaunch || 'hidden',
   coverage: { builtExecutable: true, packagedRenderer: true, packagedPreload: true, launchVisibility: true, localSetup: true, localPersistence: true, terminalRemoved: true, microphone: false, providerCalls: false }, checks: [], rendererErrors: [] };
@@ -88,7 +95,7 @@ async function stop() {
     const port = await freePort();
     const environment = { ...process.env }; delete environment.ELECTRON_RUN_AS_NODE;
     const updateArguments = updateLaunch ? [updateLaunch === 'updated' ? '--updated' : '--update-recovery'] : [];
-    child = spawn(executable, ['--hidden', ...updateArguments, '--disable-gpu', '--user-data-dir=' + profile, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=' + port], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: environment });
+    child = spawn(executable, ['--hidden', ...(preview ? ['--preview-test'] : []), ...updateArguments, '--disable-gpu', '--user-data-dir=' + profile, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=' + port], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: environment });
     child.stdout.on('data', value => { log += value; }); child.stderr.on('data', value => { log += value; });
     child.on('error', error => { report.launchError = error.message; });
     const work = async () => {
@@ -140,6 +147,8 @@ async function stop() {
         await pause(50);
       }
       report.initialVisibility = visibility;
+      report.electron = await evaluate("navigator.userAgent.match(/Electron\\/([\\d.]+)/)?.[1]");
+      check('Built application uses the exact locked Electron runtime', report.electron === require('../package-lock.json').packages['node_modules/electron'].version);
       check(updateLaunch ? `Packaged ${updateArguments[0]} launch overrides --hidden and shows the app` : 'Ordinary packaged --hidden launch stays in the tray', visibility?.visible === !!updateLaunch);
       const boot = await evaluate(`({ node: typeof process, require: typeof require, offline: typeof window.OlangaOfflineSpeech?.transcribe, provider: typeof window.electronAPI?.providerGenerate, undo: typeof window.electronAPI?.undoDesktopEdit, apps: typeof window.electronAPI?.listAppCapabilities, workbench: typeof window.openOlangaWorkbench, sessions: typeof window.electronAPI?.workSessionCapture, phone: typeof window.electronAPI?.phoneStatus })`);
       check('Packaged preload exposes new capabilities with renderer isolation', boot.node === 'undefined' && boot.require === 'undefined' && [boot.offline, boot.provider, boot.undo, boot.apps, boot.workbench, boot.sessions, boot.phone].every(value => value === 'function'));
@@ -156,6 +165,31 @@ async function stop() {
       await evaluate(`document.getElementById('startLocalBtn').click(); void 0`);
       const local = await evaluate(`({ visible: !document.getElementById('mainScreen').classList.contains('hidden'), key: !!apiKey, mic: !!micStream, input: OlangaWorkspace.snapshot().speechInput })`);
       check('Keyless startup works without opening a microphone', local.visible && !local.key && !local.mic && local.input === 'cloud');
+      check('Packaged browser parser preserves the selected app without making a live request', await evaluate(`(() => {
+        const actions = OlangaIntents.parse('Open Gmail and Google Docs in Chrome and start a five minute timer');
+        return actions?.length === 3 && actions[0].command === '[OPEN_SITE: gmail, chrome]' &&
+          actions[1].command === '[OPEN_SITE: docs, chrome]' && actions[2].command === '[SET_TIMER: 300, Timer]' &&
+          typeof window.electronAPI.openSite === 'function';
+      })()`));
+      check('Native WAV encoding is byte-identical in the shipped Electron runtime', await evaluate(`(async () => {
+        const samples = [new Float32Array([0, -1, 1, -.224, .812]), new Float32Array(2561).fill(.355)];
+        const raw = encodeWAVBytes(samples, 16000);
+        return typeof raw.toBase64 === 'function' && raw.toBase64() === await blobToBase64(encodeWAVChunks(samples, 16000));
+      })()`));
+      check('Packaged local checklist adds, corrects, reads and completes a single dated task', await evaluate(`(async () => {
+        isTtsMuted = true;
+        await processTextCommandWithGemini('Add Verify the archive to my checklist due tomorrow');
+        const first = activeTasks[0];
+        if (!first || first.dueDate !== OlangaIntents.taskDates.resolve('tomorrow')) return false;
+        await processTextCommandWithGemini('Actually, make that Friday');
+        await processTextCommandWithGemini('What is due Friday?');
+        if (!aiText.textContent.includes('Verify the archive')) return false;
+        await processTextCommandWithGemini('Mark it done');
+        const valid = activeTasks[0].completed && activeTasks[0].id === first.id &&
+          activeTasks[0].dueDate === OlangaIntents.taskDates.resolve('friday');
+        clearAllTasks();
+        return valid;
+      })()`));
       check('Packaged conversational memory learns and revises without a provider', await evaluate(`(async () => {
         isTtsMuted = true;
         await processTextCommandWithGemini('I live in Seattle');
@@ -223,7 +257,22 @@ async function stop() {
         return activeTasks.filter(item=>item.text==='Packaged routine task').length===1 && /no open review/i.test(aiText.textContent);
       })()`));
       check('Packaged backup, history and guided audio modules are available without enabling capture', await evaluate("!!OlangaBackupCenter && typeof openOlangaNotesHistory === 'function' && typeof OlangaAudioInput.testPhrase === 'function' && !!document.getElementById('audioSetupSection') && !micStream"));
+      check('Windows volume transport is available without touching the audio device', await evaluate('electronAPI.hasVolumeWorker === true'));
+      if (!updateLaunch) {
+        check('A hidden Home cannot start a Spotify session read', await evaluate(
+          "(async () => (await electronAPI.getMediaSnapshot()).reason === 'inactive')()"));
+      }
+      check('On-device shortcuts are opt-in and start hidden in cloud mode', await evaluate(
+        "!OlangaWorkspace.quickSpeech() && document.getElementById('quickSpeechSetting').hidden && !document.getElementById('quickSpeechToggle').checked"));
       const update = await evaluate('window.electronAPI.getUpdateState()');
+      if (preview) {
+        check('Local preview disables update installation and uses separate preferences', update.preview === true &&
+          !update.canInstall && !update.canDownload && await evaluate(`(async () => {
+            const info = await electronAPI.getAppInfo();
+            const login = await electronAPI.getOpenAtLogin();
+            return info.preview && info.packaged && login.supported === false;
+          })()`));
+      }
       check('Packaged updater starts idle with no automatic download or install', update.phase === 'idle' && update.status === 'not-checked' && update.installedVersion === report.version && !update.canDownload && !update.canInstall && update.bytesReceived === 0 && update.automaticUpdatesEnabled === false);
       await evaluate("(() => { OlangaSettingsNavigation.open('user'); for (const [id, value] of Object.entries({ appearanceAccentSelect: 'rose', appearanceContrastSelect: 'strong', appearanceGlowSelect: 'subtle', appearanceMotionSelect: 'reduced', responseStyleSelect: 'concise', preferredAddressInput: 'Fixture' })) { const control = document.getElementById(id); control.value = value; control.dispatchEvent(new Event('change', { bubbles: true })); } })()");
       await evaluate("document.getElementById('timerOverlayEnabledToggle').click(); void 0");
@@ -257,6 +306,30 @@ async function stop() {
       await reloadRenderer();
       const restoredSchedules = await evaluate('window.OlangaScheduleStore.snapshot().items');
       check('Packaged schedule keeps its ID and deadline after a complete renderer reload', isDeepStrictEqual(restoredSchedules, schedules));
+      // Load both recognizers in the installed bundle before publishing.
+      // Update launches use the same bundle and check restart behavior separately.
+      if (!updateLaunch) {
+        check('Typed-only startup leaves the offline decoder unloaded', await evaluate('!window.Vosk && !voskModel && !micStream'));
+        check('Separate packaged speech worker loads and decodes without opening the microphone', await evaluate(`(async () => {
+          const release = retainVoskModel();
+          try {
+            const model = await initVosk();
+            if (!separateSpeechWorker || !model?.ready || micStream) return false;
+            for (const grammar of [undefined, '["pause","resume","[unk]"]']) {
+              const rec = new model.KaldiRecognizer(16000, grammar);
+              try {
+                await new Promise((resolve, reject) => {
+                  rec.addEventListener('error', () => reject(new Error('Packaged speech decoder failed')));
+                  rec.addEventListener('partialresult', resolve);
+                  rec.addEventListener('result', resolve);
+                  rec.acceptWaveformFloat(new Float32Array(1024), 16000);
+                });
+              } finally { rec.remove(); }
+            }
+            return model.recognizers.size === 0 && !micStream;
+          } finally { release(); }
+        })()`));
+      }
       check('Packaged startup and reloads have no uncaught renderer errors', report.rendererErrors.length === 0);
       report.passed = true;
     };

@@ -11,7 +11,12 @@ const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
 const root = path.resolve(__dirname, '..');
-const files = ['shared/fast-intents.js', 'shared/memory-learning.js', 'shared/productivity.js'];
+const dependencies = new Map([
+  ['./memory-learning', 'shared/memory-learning.js'],
+  ['./nba', 'shared/nba.js'],
+  ['./task-dates', 'shared/task-dates.js'],
+  ['./browser-actions', 'shared/browser-actions.js']
+]);
 
 function integerSetting(name, fallback, minimum, maximum) {
   const raw = process.env[name];
@@ -19,17 +24,22 @@ function integerSetting(name, fallback, minimum, maximum) {
   assert(Number.isInteger(value) && value >= minimum && value <= maximum, `${name} must be an integer from ${minimum} to ${maximum}.`);
   return value;
 }
-function git(args) {
-  return execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }).trimEnd();
+function git(args, raw = false) {
+  const output = execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  return raw ? output : output.trimEnd();
 }
-function loadModules(sources, label) {
+function loadModules(readSource, label) {
+  // Older revisions predate the sports, calendar, and browser libraries.
+  // Resolve only the dependencies each revision uses, from that revision.
+  const sources = {};
   const cache = new Map();
   function load(file) {
     if (cache.has(file)) return cache.get(file);
     const module = { exports: {} };
+    sources[file] = readSource(file);
     const requireFixture = name => {
-      assert.equal(name, './memory-learning', `Unexpected dependency in benchmark module: ${name}`);
-      return load('shared/memory-learning.js');
+      assert(dependencies.has(name), `Unexpected dependency in benchmark module: ${name}`);
+      return load(dependencies.get(name));
     };
     // Both revisions use the same VM loading path and standard built-ins. Only
     // these reviewed pure modules are evaluated; no Electron or app bootstrap.
@@ -37,7 +47,7 @@ function loadModules(sources, label) {
     cache.set(file, module.exports);
     return module.exports;
   }
-  return { intents: load(files[0]), store: load(files[2]) };
+  return { intents: load('shared/fast-intents.js'), store: load('shared/productivity.js'), sources };
 }
 function median(values) {
   const ordered = [...values].sort((a, b) => a - b);
@@ -97,9 +107,8 @@ function main() {
   try { commit = git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]); }
   catch { throw new Error(`Baseline ${JSON.stringify(ref)} is not a local commit. Use a checkout containing that history or choose another local ref.`); }
   assert.match(commit, /^[0-9a-f]{40,64}$/i);
-  const priorSources = Object.fromEntries(files.map(file => [file, git(['show', `${commit}:${file}`])]));
-  const currentSources = Object.fromEntries(files.map(file => [file, fs.readFileSync(path.join(root, file), 'utf8')]));
-  const before = loadModules(priorSources, commit), after = loadModules(currentSources, 'working-tree');
+  const before = loadModules(file => git(['show', `${commit}:${file}`], true), commit);
+  const after = loadModules(file => fs.readFileSync(path.join(root, file), 'utf8'), 'working-tree');
   const parserCases = {
     common: ['open Chrome', 'Play Spotify and raise the volume to 75%', 'what time is it', 'set a timer for one hour and thirty minutes', 'play artist "Earth, Wind and Fire" and set volume to 75%', 'set a timer for 5 minutes called Tea', 'How do I write a cover letter?', 'What are the tradeoffs between SQLite and Postgres for a small business app?', 'The website says play my liked songs'],
     single: ['open Chrome', 'set a timer for five minutes', 'what time is it', 'pause the music', 'What are the tradeoffs between SQLite and Postgres?'],
@@ -139,10 +148,10 @@ function main() {
     }
   }
   results.push(result('memory.relevant-context.first-use', cold.before, cold.after, { samples: coldSamples, storeConstructionExcluded: true }));
-  const hashes = sources => Object.fromEntries(files.map(file => [file, createHash('sha256').update(sources[file]).digest('hex')]));
+  const hashes = sources => Object.fromEntries(Object.entries(sources).map(([file, code]) => [file, createHash('sha256').update(code).digest('hex')]));
   const report = {
-    node: process.version, platform: process.platform, architecture: process.arch, baseline: { ref, commit, hashes: hashes(priorSources) },
-    current: { source: 'working-tree', head: git(['rev-parse', 'HEAD']), hashes: hashes(currentSources) }, config, units: 'milliseconds per operation',
+    node: process.version, platform: process.platform, architecture: process.arch, baseline: { ref, commit, hashes: hashes(before.sources) },
+    current: { source: 'working-tree', head: git(['rev-parse', 'HEAD']), hashes: hashes(after.sources) }, config, units: 'milliseconds per operation',
     methodology: 'Pure synthetic fixtures, warmed paired batches with alternating order. Cold retrieval uses fresh stores with setup excluded. Map storage; no network, providers, microphone, keys, or real actions.',
     limitations: ['Local component timings are not end-to-end speech latency or whole-app CPU/RAM.', 'Facts snapshot measures the old full-profile path versus the available memory-only path.', 'Results vary with Node version, machine load, GC and power settings; tiny smoke settings are not performance evidence.', 'Cold indexing cost is reported separately; semantic correctness is covered by unit tests, not timings.'], results
   };
@@ -154,4 +163,7 @@ function main() {
   }
   console.log(JSON.stringify(report));
 }
-try { main(); } catch (error) { console.error(`Efficiency benchmark: ${error.message}`); process.exitCode = 1; }
+if (require.main === module) {
+  try { main(); } catch (error) { console.error(`Efficiency benchmark: ${error.message}`); process.exitCode = 1; }
+}
+module.exports = { loadModules };

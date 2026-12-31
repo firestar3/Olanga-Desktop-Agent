@@ -54,6 +54,22 @@ test('only confirmed unfinished steps enter a fresh review; completed and uncert
 test('a dispatched native failure is uncertain and cannot offer an automatic retry',async()=>{
  const {context,say}=fixture();context.window.electronAPI.openApp=async()=>({ok:false,dispatched:true,pending:true,message:'Windows is still responding.'});await say('open notepad');const snapshot=context.window.OlangaTurns.snapshot();assert.equal(snapshot.steps[0].state,'uncertain');assert.equal(snapshot.canReviewUnfinished,false);
 });
+test('a lost playback confirmation cannot replay while a declined change can be reviewed',async()=>{
+ for(const dispatched of [true,false]){
+  const {context,say}=fixture();
+  let sent=0;
+  context.window.electronAPI.mediaControl=async command=>{
+   assert.equal(command,'MEDIA_NEXT');
+   sent++;
+   return {ok:false,verified:false,dispatched,message:dispatched?'The player did not confirm.':'The player declined.'};
+  };
+  await say('skip to the next song on Spotify');
+  const snapshot=context.window.OlangaTurns.snapshot();
+  assert.equal(sent,1);
+  assert.equal(snapshot.steps[0].state,dispatched?'uncertain':'failed');
+  assert.equal(snapshot.canReviewUnfinished,!dispatched);
+ }
+});
 test('routine editor voice request uses the exact destination and never dispatches a native command',async()=>{
  const {context,say,calls}=fixture();let opened;context.window.openOlangaRoutineEditor=(name,edit)=>{opened={name,edit};return{message:'Editor open.'};};await say('create a routine named Focus');assert.deepEqual(opened,{name:'Focus',edit:false});assert.deepEqual(calls.opened,[]);assert.deepEqual(calls.media,[]);
 });
@@ -178,6 +194,85 @@ test('local recall never guesses missing, conflicting or disabled memories and p
  store.preference('factsEnabled',true);await say('Where do I live? Also explain its history.');assert.equal(providers,3);assert.equal(calls.spoken.at(-1),'Please clarify that detail.');
 });
 
+
+test('cancelling offline transcription replaces its progress message and ignores a late decoder result', async () => {
+  const { context, store, calls } = fixture();
+  store.preference('speechInput', 'offline');
+  let finish;
+  const capture = { finish: () => new Promise(resolve => { finish = resolve; }), cancel() {} };
+  const pending = context.processAudioBlobWithGemini(null, { capture, inputMode: 'offline' });
+  assert.equal(context.aiText.textContent, 'Transcribing on this device…');
+  context.cancelAssistantRequest();
+  finish('play Spotify and set volume to 75%');
+  await pending;
+  assert.equal(context.aiText.textContent, 'Request stopped.');
+  assert.equal(context.window.OlangaTurns.snapshot().outcome, 'cancelled');
+  assert.deepEqual(calls.media, []);
+  assert.deepEqual(calls.spoken, []);
+  assert.deepEqual(context.conversationHistory, []);
+});
+
+test('stopping a dispatched command leaves an uncertainty notice while verified receipts survive cancellation', async () => {
+  const { context, say, calls } = fixture();
+  let finish;
+  context.window.electronAPI.mediaControl = () => new Promise(resolve => { finish = resolve; });
+  const pending = say('set volume to 75%');
+  await new Promise(resolve => setImmediate(resolve));
+  context.cancelAssistantRequest();
+  finish({ ok: true, verified: true, message: 'System volume is 75%.' });
+  await pending;
+  assert.match(context.aiText.textContent, /already sent to Windows may still finish/);
+  assert.deepEqual(calls.spoken, []);
+  const request = context.beginAssistantRequest();
+  context.acknowledgeAssistantRequest(request, { speak: false });
+  let release;
+  request.acknowledgement = new Promise(resolve => { release = resolve; });
+  const speaking = context.finishAssistantTurn('Playback paused.', false, request);
+  context.cancelAssistantRequest();
+  release();
+  await speaking;
+  assert.equal(context.aiText.textContent, 'Playback paused.');
+});
+
+test('a cancelled stream keeps its last answer and ignores later chunks after a new request', async () => {
+  const { context } = fixture();
+  const request = context.beginAssistantRequest();
+  context.acknowledgeAssistantRequest(request, { speak: false });
+  const reply = context.startStreamedReply(request);
+  reply.push('First sentence.');
+  context.cancelAssistantRequest();
+  assert.equal(context.aiText.textContent, 'First sentence.');
+  const next = context.beginAssistantRequest();
+  context.acknowledgeAssistantRequest(next, { speak: false });
+  reply.push(' Late text.');
+  assert.equal(context.aiText.textContent, 'Thinking…');
+  context.cancelAssistantRequest();
+  assert.equal(context.aiText.textContent, 'Request stopped.');
+});
+
+test('a late screen description or diagnosis cannot overwrite a new answer or start another provider step', async () => {
+  for (const stage of ['description', 'reasoning']) {
+    const { context } = fixture();
+    let release, calls = 0;
+    const wait = () => new Promise(resolve => { release = resolve; });
+    context.describeScreenWithGemini = async () => stage === 'description' ? wait() : 'visible text';
+    context.callGeminiSpecialist = async () => { calls++; return stage === 'reasoning' ? wait() : 'ignored'; };
+    context.composeSpecialistResponse = async () => { calls++; return 'late answer'; };
+    const request = context.beginAssistantRequest();
+    const pending = context.analyzeScreenWithSpecialists('fixture', 'explain this', request.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    context.cancelAssistantRequest();
+    const stopped = context.aiText.textContent;
+    context.beginAssistantRequest();
+    context.aiText.textContent = 'Next answer.';
+    release('obsolete');
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(stopped, 'Request stopped.');
+    assert.equal(context.aiText.textContent, 'Next answer.');
+    assert.equal(calls, stage === 'description' ? 0 : 1);
+    context.cancelAssistantRequest();
+  }
+});
 
 test('verified result synthesis starts before acknowledgment ends, with no optimistic receipt',async()=>{
  const {context,say,calls}=fixture();const events=[];let acknowledge,verify;

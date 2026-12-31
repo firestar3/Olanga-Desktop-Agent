@@ -92,70 +92,119 @@ async function wait(ms, signal) {
   try { await abortable(new Promise(resolve => { timer = setTimeout(resolve, ms); }), signal); }
   finally { clearTimeout(timer); }
 }
-async function readResponse(response, signal) {
+function checkResponseSize(response) {
   if (Number(response.headers?.get?.('content-length') || 0) > LIMITS.responseBytes) throw fail('Gemini response was too large.', 'invalid-response');
+}
+// One abort listener covers the whole body, including a reader that ignores
+// cancellation. A late read must never reach the parser or its text callback.
+async function readChunks(reader, signal, checkDeadline, accept) {
+  async function drain() {
+    let size = 0;
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return;
+      checkDeadline();
+      if (done) return;
+      size += value.byteLength;
+      if (size > LIMITS.responseBytes) throw fail('Gemini response was too large.', 'invalid-response');
+      if (accept(value) === true) return;
+    }
+  }
+  try {
+    // Subscribe before the first read. An adapter can cancel synchronously.
+    await abortable(Promise.resolve().then(drain), signal);
+  } finally {
+    // A pending read may outlive the request. Release the parser and its buffers.
+    accept = checkDeadline = null;
+    try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* Already closed. */ }
+    try { reader.releaseLock(); } catch { /* A non-cooperative reader may still have a pending read. */ }
+  }
+}
+async function readResponse(response, signal, checkDeadline) {
+  checkResponseSize(response);
   let text;
   if (response.body?.getReader) {
-    const reader = response.body.getReader(), chunks = []; let size = 0;
-    try {
-      for (;;) {
-        const chunk = await abortable(reader.read(), signal);
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-        if (size > LIMITS.responseBytes) throw fail('Gemini response was too large.', 'invalid-response');
-        chunks.push(Buffer.from(chunk.value));
-      }
-      text = Buffer.concat(chunks).toString('utf8');
-    } finally {
-      try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* Already closed. */ }
-      try { reader.releaseLock(); } catch { /* A non-cooperative reader may still have a pending read. */ }
-    }
+    const chunks = [];
+    await readChunks(response.body.getReader(), signal, checkDeadline, value => {
+      chunks.push(Buffer.from(value));
+    });
+    text = Buffer.concat(chunks).toString('utf8');
   } else {
     text = await abortable(response.text(), signal);
+    checkDeadline();
     if (Buffer.byteLength(text, 'utf8') > LIMITS.responseBytes) throw fail('Gemini response was too large.', 'invalid-response');
   }
   try { return JSON.parse(text); } catch { throw fail('Gemini returned an unreadable response.', 'invalid-response'); }
 }
+function visibleText(parts) {
+  if (!Array.isArray(parts)) return '';
+  let text = '';
+  for (const part of parts) {
+    if (part && !part.thought && typeof part.text === 'string') text += part.text;
+  }
+  return text;
+}
 // Server-sent events from streamGenerateContent: each event carries a partial
 // response. Thought parts are never forwarded, and the total size is bounded.
-async function readEventStream(response, signal, onText) {
+async function readEventStream(response, signal, onText, checkDeadline) {
+  checkResponseSize(response);
   const reader = response.body?.getReader?.();
   if (!reader) throw fail('Gemini returned an unreadable response.', 'invalid-response');
   const decoder = new TextDecoder();
-  let buffer = '', size = 0, text = '', usage = null, finishReason = null;
-  const handle = raw => {
-    const payload = raw.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
-    if (!payload || payload === '[DONE]') return;
+  let text = '', usage = null, finishReason = null;
+  let line = '', skipLF = false, ended = false;
+  const event = [];
+  const dispatch = () => {
+    if (!event.length) return;
+    const payload = event.length === 1 ? event[0] : event.join('\n');
+    event.length = 0;
+    if (!payload) return;
+    if (payload.trim() === '[DONE]') { ended = true; return; }
     let data;
     try { data = JSON.parse(payload); } catch { throw fail('Gemini returned an unreadable response.', 'invalid-response'); }
     if (data?.error) throw providerError(Number(data.error.code) || 500);
     if (data?.usageMetadata) usage = usageOf(data);
     const candidate = data?.candidates?.[0];
     if (candidate?.finishReason) finishReason = candidate.finishReason;
-    const parts = candidate?.content?.parts;
-    const delta = Array.isArray(parts) ? parts.filter(part => part && !part.thought && typeof part.text === 'string').map(part => part.text).join('') : '';
+    const delta = visibleText(candidate?.content?.parts);
     if (!delta) return;
+    checkDeadline();
     text += delta;
     try { onText(delta); } catch { /* A closed renderer cannot break the request. */ }
+    if (signal.aborted) throw abortError();
   };
-  try {
-    for (;;) {
-      const chunk = await abortable(reader.read(), signal);
-      if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > LIMITS.responseBytes) throw fail('Gemini response was too large.', 'invalid-response');
-      buffer += decoder.decode(chunk.value, { stream: true });
-      for (let boundary = /\r?\n\r?\n/.exec(buffer); boundary; boundary = /\r?\n\r?\n/.exec(buffer)) {
-        const raw = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary[0].length);
-        handle(raw);
-      }
+  const acceptLine = value => {
+    if (!value) dispatch();
+    else if (value.startsWith('data:')) event.push(value.slice(5).trimStart());
+  };
+  // Scan each character once. A fragmented event can span many reads.
+  // CRLF is one line ending even when it straddles two network packets.
+  const newline = /[\r\n]/g;
+  const consume = fragment => {
+    if (!fragment) return;
+    let start = skipLF && fragment[0] === '\n' ? 1 : 0;
+    skipLF = fragment.endsWith('\r');
+    newline.lastIndex = start;
+    // The index alone is enough. Avoid allocating a match for each line.
+    while (newline.test(fragment)) {
+      const end = newline.lastIndex - 1;
+      acceptLine(line + fragment.slice(start, end));
+      if (ended) return;
+      line = '';
+      start = newline.lastIndex;
+      if (fragment[end] === '\r' && fragment[start] === '\n') newline.lastIndex = ++start;
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) handle(buffer);
-  } finally {
-    try { void Promise.resolve(reader.cancel()).catch(() => {}); } catch { /* Already closed. */ }
-    try { reader.releaseLock(); } catch { /* A non-cooperative reader may still have a pending read. */ }
+    line += fragment.slice(start);
+  };
+  await readChunks(reader, signal, checkDeadline, value => {
+    consume(decoder.decode(value, { stream: true }));
+    return ended;
+  });
+  if (!ended) {
+    checkDeadline();
+    consume(decoder.decode());
+    if (line) acceptLine(line);
+    dispatch();
   }
   return { text: text.trim(), usage: usage || usageOf(null), finishReason };
 }
@@ -166,12 +215,12 @@ function usageOf(data) {
 }
 // A 429 body names the exhausted quota and how long it lasts. Only these two
 // facts are read; the rest of the body is discarded.
-async function rateLimitOf(response, signal) {
+async function rateLimitOf(response, signal, checkDeadline) {
   const reading = new AbortController(), stop = () => reading.abort();
   const timer = setTimeout(stop, 1500);
   signal.addEventListener('abort', stop, { once: true });
   try {
-    const data = await readResponse(response, reading.signal);
+    const data = await readResponse(response, reading.signal, checkDeadline);
     const details = Array.isArray(data?.error?.details) ? data.error.details : [];
     const delay = /^(\d{1,6}(?:\.\d+)?)s$/.exec(details.find(detail => typeof detail?.retryDelay === 'string')?.retryDelay || '');
     const quotas = details.flatMap(detail => (Array.isArray(detail?.violations) ? detail.violations : [])).map(violation => String(violation?.quotaId || '')).join(' ');
@@ -194,10 +243,59 @@ function createProviderService({ fetchImpl = globalThis.fetch, getCredentials, n
   const active = new Map(), recent = [];
   const totals = { requests: 0, attempts: 0, succeeded: 0, failed: 0, cancelled: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0 };
   let disposed = false, configured = false, currentKeyIndex = 0;
+  // Warm one connection with a bodyless request while the user is speaking.
+  // A stalled probe must not pile up connections or hold an old window open.
+  let warming = null, warmedAt = -Infinity;
+  async function warm(owner) {
+    const started = now();
+    if (disposed || warming || started - warmedAt < 15000) return;
+    warmedAt = started;
+    const controller = new AbortController();
+    const probe = warming = { owner, controller };
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    timeout.unref?.();
+    try {
+      const request = fetchImpl('https://generativelanguage.googleapis.com/v1beta/models', {
+        method: 'HEAD', redirect: 'error', signal: controller.signal
+      });
+      await abortable(Promise.resolve(request).then(cancelBody), controller.signal);
+    } catch { /* Optional. Generation uses its own request and deadline. */ }
+    finally {
+      clearTimeout(timeout);
+      if (warming === probe) warming = null;
+    }
+  }
+
+  function cancel(id, owner) {
+    const record = active.get(id);
+    if (!record || record.owner !== owner) return { cancelled: false };
+    active.delete(id);
+    record.controller.abort();
+    return { cancelled: true };
+  }
+
+  function cancelOwner(owner) {
+    if (warming && warming.owner === owner) {
+      const { controller } = warming;
+      warming = null;
+      controller.abort();
+    }
+    for (const [id, record] of [...active]) {
+      if (record.owner === owner) cancel(id, owner);
+    }
+  }
+
+  function dispose() {
+    disposed = true;
+    warming?.controller.abort();
+    for (const record of active.values()) record.controller.abort();
+    active.clear();
+  }
+
   // With onText, the reply streams: partial text is delivered as it arrives and
   // the full text is still returned. Streams serve spoken answers only; they
   // never feed action dispatch, so a length stop is reported as truncated.
-  async function generate(payload, onText) {
+  async function generate(payload, onText, owner) {
     const streaming = typeof onText === 'function';
     let request;
     try { request = validateRequest(payload); }
@@ -205,9 +303,21 @@ function createProviderService({ fetchImpl = globalThis.fetch, getCredentials, n
     if (disposed) return { ok: false, error: { message: 'Gemini service is closed.', code: 'unavailable', status: 0, name: 'Error' } };
     if (active.has(request.requestId) || active.size >= LIMITS.concurrency) return { ok: false, error: { message: 'Too many Gemini requests are running. Try again after they finish.', code: 'busy', status: 0, name: 'Error' } };
     const controller = new AbortController(), startedAt = now();
-    const record = { controller, timedOut: false, attempts: 0, model: request.model, keyIndex: 0, usage: usageOf(null) };
+    const record = { owner, controller, timedOut: false, attempts: 0, model: request.model, keyIndex: 0, usage: usageOf(null) };
     active.set(request.requestId, record); totals.requests++;
-    const timer = setTimeout(() => { record.timedOut = true; controller.abort(); }, request.timeoutMs);
+    const deadline = startedAt + request.timeoutMs;
+    const expire = () => {
+      if (controller.signal.aborted) return;
+      record.timedOut = true;
+      controller.abort();
+    };
+    const timer = setTimeout(expire, request.timeoutMs);
+    // A synchronous key lookup or a batch of buffered chunks can keep
+    // promise callbacks running ahead of the timer on a busy main thread.
+    function checkDeadline() {
+      if (!controller.signal.aborted && now() >= deadline) expire();
+      if (controller.signal.aborted) throw abortError();
+    }
     let outcome = 'failed', status = 0, limit = null;
     try {
       let credentials;
@@ -218,9 +328,13 @@ function createProviderService({ fetchImpl = globalThis.fetch, getCredentials, n
       if (!configured) throw fail('Add and securely save your Gemini API key in Settings first.', 'missing-credential');
       const rotation = credentials.rotation === true;
       record.keyIndex = (request.keyIndex ?? currentKeyIndex) % keys.length;
+      checkDeadline();
       let keysTried = 0;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (controller.signal.aborted) throw abortError();
+        // A delayed event loop can resume a retry before the deadline
+        // callback has had a chance to abort it.
+        if (attempt && now() >= deadline) break;
         record.attempts++; totals.attempts++;
         const fetching = Promise.resolve(fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${request.model}:${streaming ? 'streamGenerateContent?alt=sse' : 'generateContent'}`, {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keys[record.keyIndex] }, body: request.json,
@@ -231,38 +345,50 @@ function createProviderService({ fetchImpl = globalThis.fetch, getCredentials, n
         void fetching.then(response => { if (controller.signal.aborted) cancelBody(response); }, () => {});
         const response = await abortable(fetching, controller.signal);
         try {
-          if (controller.signal.aborted) throw abortError();
+          checkDeadline();
           status = response.status;
           if (status === 429 || status === 503) {
-            limit = status === 429 ? await rateLimitOf(response, controller.signal) : null;
-            cancelBody(response);
-            if (controller.signal.aborted) throw abortError();
+            const rotate = status === 429 && rotation && keysTried < keys.length - 1;
+            // With another configured key and an attempt left, no field in
+            // this body changes the next step. The finally block releases it.
+            // Keep the final quota details for the user and diagnostics.
+            limit = status === 429 && (!rotate || attempt === 2) ? await rateLimitOf(response, controller.signal, checkDeadline) : null;
+            checkDeadline();
             if (status === 503 && request.allowFallback) break;
-            if (status === 429 && rotation && keysTried < keys.length - 1) { record.keyIndex = (record.keyIndex + 1) % keys.length; currentKeyIndex = record.keyIndex; keysTried++; continue; }
+            if (rotate) {
+              record.keyIndex = (record.keyIndex + 1) % keys.length;
+              currentKeyIndex = record.keyIndex;
+              keysTried++;
+              continue;
+            }
             if (attempt === 2) break;
             // Backoff cannot outlast a daily quota or one that frees up later.
             if (limit && (limit.kind === 'daily' || limit.retryMs > 6000)) break;
-            await abortable(sleep(Math.min(6000, Math.max(1000 * 2 ** attempt, limit?.retryMs || 0)), controller.signal), controller.signal);
+            const delay = Math.max(1000 * 2 ** attempt, limit?.retryMs || 0);
+            // Return the actual provider error if waiting would consume the
+            // entire request budget. Never shorten a requested retry interval.
+            if (now() + delay >= deadline) break;
+            cancelBody(response);
+            await abortable(sleep(delay, controller.signal), controller.signal);
             keysTried = 0; continue;
           }
           if (!response.ok) throw providerError(status);
           if (streaming) {
-            const streamed = await readEventStream(response, controller.signal, onText);
-            if (controller.signal.aborted) throw abortError();
+            const streamed = await readEventStream(response, controller.signal, onText, checkDeadline);
+            checkDeadline();
             record.usage = streamed.usage;
             for (const [name, value] of Object.entries(record.usage)) totals[name] += value;
             if (!streamed.text) throw fail('No response from Gemini.', 'empty-response');
             currentKeyIndex = record.keyIndex; outcome = 'succeeded';
             return { ok: true, text: streamed.text, keyIndex: record.keyIndex, usage: record.usage, truncated: streamed.finishReason === 'MAX_TOKENS' };
           }
-          const data = await readResponse(response, controller.signal);
-          if (controller.signal.aborted) throw abortError();
+          const data = await readResponse(response, controller.signal, checkDeadline);
+          checkDeadline();
           record.usage = usageOf(data);
           for (const [name, value] of Object.entries(record.usage)) totals[name] += value;
           const candidate = data?.candidates?.[0];
           if (candidate?.finishReason === 'MAX_TOKENS') throw fail('The response was too long. Try a smaller task.', 'max-tokens');
-          const parts = candidate?.content?.parts;
-          const text = Array.isArray(parts) ? parts.filter(part => part && !part.thought && typeof part.text === 'string').map(part => part.text).join('').trim() : '';
+          const text = visibleText(candidate?.content?.parts).trim();
           if (!text) throw fail('No response from Gemini.', 'empty-response');
           currentKeyIndex = record.keyIndex; outcome = 'succeeded';
           return { ok: true, text, keyIndex: record.keyIndex, usage: record.usage };
@@ -277,16 +403,18 @@ function createProviderService({ fetchImpl = globalThis.fetch, getCredentials, n
       else safe = fail('Gemini could not connect. Check your connection and try again.', 'network');
       return { ok: false, keyIndex: record.keyIndex, error: { message: safe.message, code: safe.code, status: safe.status || 0, name: safe.name } };
     } finally {
-      clearTimeout(timer); active.delete(request.requestId); totals[outcome]++;
+      clearTimeout(timer);
+      // Stop frees a slot synchronously. The next page can already have
+      // reused this ID by the time the old request reaches its finally.
+      if (active.get(request.requestId) === record) active.delete(request.requestId);
+      totals[outcome]++;
       recent.push({ model: record.model, outcome, status: integer(status, 100, 599) ? status : 0, attempts: record.attempts, durationMs: Math.max(0, now() - startedAt), at: now(), ...record.usage, ...(outcome === 'failed' && status === 429 && limit ? { rateLimit: limit.kind, retryMs: limit.retryMs } : {}) });
       if (recent.length > LIMITS.recent) recent.splice(0, recent.length - LIMITS.recent);
     }
   }
   return {
-    generate,
-    cancel(id) { if (!requestId(id)) return { cancelled: false }; const record = active.get(id); if (record) record.controller.abort(); return { cancelled: !!record }; },
+    generate, warm, cancel, cancelOwner, dispose,
     status() { return { provider: 'gemini', configured, active: active.size, limits: { concurrency: LIMITS.concurrency, timeoutMs: LIMITS.timeoutMs }, totals: { ...totals }, recent: recent.map(item => ({ ...item })) }; },
-    dispose() { disposed = true; for (const record of active.values()) record.controller.abort(); }
   };
 }
 

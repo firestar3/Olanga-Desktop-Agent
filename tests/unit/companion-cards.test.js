@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizeMedia, sportsVisible, createMediaMonitor } = require('../../js/companion-cards');
+const { normalizeMedia, playbackAction, sportsVisible, createMediaMonitor } = require('../../js/companion-cards');
 const receipt = (status = 'Playing', title = 'Test track') => ({ ok: true, verified: true, status, title, artist: 'Test artist' });
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 async function settle() { for (let n = 0; n < 15; n++) await Promise.resolve(); }
@@ -34,6 +34,27 @@ test('music accepts only verified state and uses honest labels for missing metad
   assert.equal(normalizeMedia({ ok: false, verified: true, reason: 'no-session' }).title, 'Nothing playing on Spotify');
   assert.equal(normalizeMedia({ ...receipt(), title: 'x'.repeat(500), artist: 'a\u0000b' }).title.length, 160);
   assert.equal(normalizeMedia({ ...receipt(), artist: 'a\u0000b' }).artist, 'a b');
+});
+
+test('only a verified empty Spotify session can start from the idle Play button', () => {
+  const closed = { source: 'spotify', ok: false, verified: true, status: 'Closed', reason: 'no-session' };
+  const actions = value => ['Previous', 'Toggle', 'Next'].map(control => playbackAction(normalizeMedia(value), control));
+  assert.deepEqual(actions(closed), [null, 'PLAY', null]);
+  for (const value of [null, { status: 'Closed' }, { ...closed, ok: true }, { ...closed, source: 'media' },
+    { ...closed, verified: false }, { ...closed, reason: 'inactive' }, { ...receipt(), source: 'browser' },
+    receipt('Changing'), receipt('Unknown'), { ...receipt(), verified: false }]) {
+    assert.deepEqual(actions(value), [null, null, null]);
+  }
+});
+
+test('the Spotify card asks for the indicated state even if playback changes before Windows receives it', () => {
+  for (const state of ['Playing', 'Opened', 'Stopped', 'Paused']) {
+    const media = normalizeMedia(receipt(state));
+    assert.equal(playbackAction(media, 'Toggle'), state === 'Playing' ? 'PAUSE' : 'PLAY');
+    assert.equal(playbackAction(media, 'Previous'), 'PREV');
+    assert.equal(playbackAction(media, 'Next'), 'NEXT');
+    assert.equal(playbackAction(media, 'Other'), null);
+  }
 });
 
 test('media polling begins only when active, uses five seconds while playing, and does not overlap', async t => {

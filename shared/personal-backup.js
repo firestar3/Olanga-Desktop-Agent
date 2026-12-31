@@ -33,7 +33,14 @@
       });
     }
     if (name === 'timers') return list(input, 100, item => {
-      if (!exact(item, ['label', 'kind', 'remainingMs']) || !['timer', 'reminder', 'alarm'].includes(item.kind) || !Number.isSafeInteger(item.remainingMs) || item.remainingMs < 0 || item.remainingMs > 31536000000) throw new Error('An imported timer is invalid.');
+      const hasNext = plain(item) && Object.hasOwn(item, 'nextTimer');
+      if (hasNext) {
+        const next = item.nextTimer;
+        if (item.kind !== 'timer' || !exact(next, ['seconds', 'label']) || !Number.isInteger(next.seconds) ||
+            next.seconds < 1 || next.seconds > 86400 || typeof next.label !== 'string' || !next.label.trim() ||
+            next.label.length > 80 || /[\x00-\x1f\[\]]/.test(next.label)) throw new Error('An imported timer sequence is invalid.');
+      }
+      if (!exact(item, ['label', 'kind', 'remainingMs', ...(hasNext ? ['nextTimer'] : [])]) || !['timer', 'reminder', 'alarm'].includes(item.kind) || !Number.isSafeInteger(item.remainingMs) || item.remainingMs < 0 || item.remainingMs > 31536000000) throw new Error('An imported timer is invalid.');
       text(item.label, 200); return clone(item);
     });
     if (name === 'schedules') return list(input, Schedules.LIMIT, item => {

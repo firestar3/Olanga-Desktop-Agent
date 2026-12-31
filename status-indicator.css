@@ -28,6 +28,30 @@
 * { box-sizing: border-box; }
 html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; user-select: none; }
 body { color: var(--text-primary); }
+#quietReply {
+  position: absolute; display: flex; flex-direction: column; gap: 7px; padding: 9px 12px 12px;
+  background: #15151f; border: 1px solid #373749; border-radius: 16px 16px 5px 16px;
+  box-shadow: 0 3px 10px #0004; overflow: auto; scrollbar-width: thin; overscroll-behavior: contain;
+}
+#quietReply header { display: flex; align-items: center; justify-content: space-between; height: 25px; }
+#quietReply button, #replyCompose { border: 0; background: transparent; padding: 0; }
+#quietReply #replyOpen { font-size: 14px; font-weight: 600; color: #c7c3ff; }
+#quietReply #replyDismiss { color: #bcbccc; font-size: 21px; line-height: 24px; width: 25px; border-radius: 7px; }
+#quietReply #replyDismiss:hover { background: #343443; color: white; }
+#quietReply p {
+  margin: 0; flex: 1; min-height: 26px; overflow: auto; user-select: text; white-space: pre-wrap;
+  overflow-wrap: anywhere; font-size: 14px; line-height: 1.4; color: #f3f3f8; scrollbar-width: thin;
+}
+#replyForm { display: flex; align-items: center; background: #0e0e15; border: 1px solid #383849; padding: 4px; border-radius: 18px; }
+#replyForm:focus-within { border-color: #a29bfe; }
+#replyInput { font: inherit; font-size: 13px; flex: 1; min-width: 0; border: 0; background: transparent; color: inherit; padding: 4px 6px; outline: none; }
+#replyInput::placeholder { color: #a5a5ba; }
+#quietReply #replyForm button { background: #7464ee; width: 27px; height: 27px; border-radius: 50%; display: grid; place-items: center; color: white; }
+#quietReply #replyForm button:disabled { background: #282835; color: #9999ae; cursor: default; }
+#quietReply #replyStop, #quietReply #replyReview, #replyCompose { background: #39345d; color: #e0deff; font-size: 13px; border-radius: 8px; padding: 5px 12px; }
+#quietReply #replyStop:hover, #quietReply #replyReview:hover, #replyCompose:hover { background: #4a4378; }
+#quietReply #replyStop { align-self: flex-start; min-height: 31px; }
+#quietReply #replyStop:disabled { cursor: default; opacity: .75; }
 [hidden] { display: none !important; }
 button { font: inherit; color: inherit; cursor: pointer; -webkit-app-region: no-drag; }
 button:focus-visible { outline: 1px solid var(--accent-light); outline-offset: -1px; }

@@ -17,6 +17,19 @@ test('routine labels preserve exact percentages, timer durations and names witho
   for (const [command, expected] of cases) assert.equal(formatCommand(command), expected);
 });
 
+test('Home step labels use the same verified team and browser choices as the command', () => {
+  for (const [command, expected] of [
+    ['[OPEN_BOX_SCORE: gs, chrome, latest]', 'Open the latest Golden State Warriors box score on ESPN in Chrome'],
+    ['[OPEN_BOX_SCORE: ny, edge, live]', 'Open the live New York Knicks box score on ESPN in Edge'],
+    ['[OPEN_BOX_SCORE: lal, default, final]', 'Open the last completed Los Angeles Lakers box score on ESPN in your default browser'],
+    ['[NBA_SCORE: bos, next]', 'Check when the Boston Celtics play next'],
+    ['[NBA_SCORE: gs, live]', 'Check the live Golden State Warriors score'],
+    ['[NBA_SCORE: xyz, live]', 'Unavailable game'],
+    ['[OPEN_BOX_SCORE: gs, unknown, latest]', 'Unavailable game'],
+    ['[SET_TIMER: 600, Timer]', 'Start a timer for 10 minutes']
+  ]) assert.equal(formatCommand(command), expected);
+});
+
 test('routine app and Spotify labels distinguish the exact target, layout and collection type', () => {
   const cases = [
     ['[OPEN_APP: Visual Studio Code]', 'Open app: “Visual Studio Code”'],

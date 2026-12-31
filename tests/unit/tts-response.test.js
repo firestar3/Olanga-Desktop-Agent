@@ -17,6 +17,152 @@ function fixture(synthesize) {
   return context;
 }
 
+test('a cancelled service response never falls back or speaks a later chunk from a closing window', async () => {
+  for (const cancelledAt of [1, 2]) {
+    let calls = 0, played = 0, followUps = 0;
+    const context = fixture(async () => ++calls === cancelledAt ? { cancelled: true } : { audioBase64: 'AAAAAA==' });
+    context.splitIntoSpeechChunks = () => ['First segment.', 'Last segment.'];
+    context.playSpeechChunk = async () => { played++; return true; };
+    context.speakWithWindowsTts = async () => { followUps++; return true; };
+    const result = await context.speakResponseAndThen('First segment. Last segment.', () => { followUps++; });
+    const watchdog = vm.runInContext('speakingWatchdog', context);
+    context.stopAssistantSpeech();
+    assert.equal(played, cancelledAt - 1);
+    assert.equal(followUps, 0);
+    assert.equal(result.status, 'cancelled');
+    assert.equal(watchdog, null);
+    assert.equal(vm.runInContext('magpieUnavailableUntil', context), 0);
+  }
+});
+
+test('Magpie transports only the requested PCM and preserves every sample without a text conversion', async () => {
+  const payloads = [];
+  const slab = Buffer.alloc(185000, 247);
+  const pcm = slab.subarray(17, 183775);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = i % 251;
+  const expected = Buffer.from(pcm);
+  const context = fixture(async request => {
+    payloads.push(request);
+    return { pcm: new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.length) };
+  });
+  context.decodeBase64ToUint8Array = () => assert.fail('Unexpected base64 conversion');
+  const voice = context.getSelectedNvidiaVoiceConfig();
+  const wav = await context.getMagpieAudio('Reading the result.', voice);
+  slab.fill(0);
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0].audioFormat, 'pcm16');
+  const bytes = Buffer.from(await wav.arrayBuffer());
+  assert.equal(bytes.length, expected.length + 44);
+  assert.equal(bytes.readUInt32LE(40), expected.length);
+  assert.deepEqual(bytes.subarray(44), expected);
+  assert.equal(await context.getMagpieAudio('Reading the result.', voice), wav);
+  assert.equal(payloads.length, 1);
+});
+
+test('incomplete or invalid PCM is never played or cached, and older voice responses still work', async () => {
+  const replies = [new Uint8Array(0), Uint8Array.of(1), [1, 2], new Uint16Array(2)];
+  const context = fixture(async () => replies.length ? { pcm: replies.shift() } : { audioBase64: 'AP//AA==' });
+  const read = () => context.getMagpieAudio('Check again.', context.getSelectedNvidiaVoiceConfig());
+  for (let index = 0; index < 4; index++) await assert.rejects(read(), /invalid|empty|incomplete/i);
+  const wav = await read();
+  assert.deepEqual([...new Uint8Array(await wav.arrayBuffer(), 44)], [0, 255, 255, 0]);
+});
+
+test('the native voice decoder and its compatibility path produce identical, correctly sized WAVs', async () => {
+  const context = fixture();
+  const pcm = Buffer.alloc(100002);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = i % 256;
+  const encoded = pcm.toString('base64');
+  for (const native of [false, true]) {
+    let calls = 0;
+    context.Uint8Array = class extends Uint8Array {};
+    if (native) {
+      context.Uint8Array.fromBase64 = value => {
+        calls++;
+        return Buffer.concat([Buffer.of(7), Buffer.from(value, 'base64'), Buffer.of(9)]).subarray(1, -1);
+      };
+      context.atob = () => { throw new Error('Unexpected binary string'); };
+    } else Object.defineProperty(context.Uint8Array, 'fromBase64', { value: undefined });
+    const data = context.decodeBase64ToUint8Array(encoded);
+    const wav = context.pcmToWav(data, 22050, 1, 16);
+    data.fill(0);
+    assert.equal(calls, Number(native));
+    const bytes = Buffer.from(await wav.arrayBuffer());
+    assert.equal(wav.type, 'audio/wav');
+    assert.equal(bytes.readUInt32LE(4), pcm.length + 36);
+    assert.equal(bytes.readUInt32LE(24), 22050);
+    assert.equal(bytes.readUInt32LE(40), pcm.length);
+    assert.deepEqual(bytes.subarray(44), pcm);
+  }
+});
+
+test('an interrupted reply cancels only its own live Magpie requests through the bridge', async () => {
+  const sent = [], cancelled = [];
+  const context = fixture(payload => new Promise(resolve => sent.push({ payload, resolve })));
+  context.window.electronAPI.nvidiaTtsCancel = id => { cancelled.push(id); };
+  context.OlangaConversation = require('../../shared/conversation');
+  const stream = context.createSpeechStream();
+  stream.push('First part. Next part. Final part. ');
+  assert.equal(sent.length, 3);
+  const ids = sent.map(({ payload }) => payload.requestId);
+  try {
+    sent[1].resolve({ audioBase64: 'AAAAAA==' });
+    await new Promise(resolve => setImmediate(resolve));
+    context.stopAssistantSpeech();
+    assert.equal(await stream.done, false);
+    assert.ok(ids.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(id)));
+    assert.equal(new Set(ids).size, 3);
+    assert.deepEqual(cancelled, [ids[0], ids[2]]);
+    context.stopAssistantSpeech();
+    assert.equal(cancelled.length, 2, 'repeated Stop does not cancel twice');
+  } finally {
+    context.stopAssistantSpeech();
+    for (const item of sent) item.resolve({ audioBase64: 'AAAAAA==' });
+  }
+});
+
+test('cancellation reaches a prepared receipt and a regular response even if the bridge stops responding', async () => {
+  for (const prepared of [false, true]) {
+    const sent = [], cancelled = [];
+    const context = fixture(payload => new Promise(resolve => sent.push({ payload, resolve })));
+    context.window.electronAPI.nvidiaTtsCancel = id => { cancelled.push(id); return Promise.reject(new Error('Disconnected')); };
+    const text = 'System volume is 75%.';
+    const preparedSpeech = prepared ? context.prepareAssistantResponseSpeech(text) : undefined;
+    const done = context.speakResponse(text, { preparedSpeech });
+    context.stopAssistantSpeech();
+    assert.equal((await done).status, 'cancelled');
+    assert.equal(sent.length, 1);
+    sent[0].resolve({ audioBase64: 'AAAAAA==' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(cancelled.length, 1);
+    assert.equal(cancelled[0], sent[0].payload.requestId);
+    assert.equal(vm.runInContext('magpieAudioCache.size', context), 0);
+    assert.equal(vm.runInContext('magpieUnavailableUntil', context), 0);
+  }
+});
+
+test('timed out synthesis cancels the native request once without dropping healthy cached audio', async () => {
+  let timeout, submitted;
+  const cancelled = [];
+  const context = fixture(payload => {
+    if (payload.text === 'Healthy.') return Promise.resolve({ audioBase64: 'AAAAAA==' });
+    submitted = payload;
+    return new Promise(() => {});
+  });
+  context.setTimeout = (fn, ms) => { assert.equal(ms, 8000); timeout = fn; return fn; };
+  context.clearTimeout = () => {};
+  context.window.electronAPI.nvidiaTtsCancel = id => { cancelled.push(id); throw new Error('Closing'); };
+  const voice = context.getSelectedNvidiaVoiceConfig();
+  const healthy = await context.getMagpieAudio('Healthy.', voice);
+  const controller = new AbortController();
+  const stalled = context.getMagpieAudio('Stalled.', voice, { signal: controller.signal });
+  timeout();
+  controller.abort();
+  await assert.rejects(stalled, /timed out/);
+  assert.deepEqual(cancelled, [submitted.requestId]);
+  assert.equal(await context.getMagpieAudio('Healthy.', voice), healthy);
+});
+
 test('prepared confirmation is shared with playback and cached per voice', async () => {
   const requests = [];
   const context = fixture(async request => { requests.push(request); return { audioBase64: 'AAAAAA==' }; });
@@ -43,6 +189,38 @@ test('failed speech synthesis is evicted so retry can recover', async () => {
   await assert.rejects(context.getMagpieAudio('Playing.', voice), /Unavailable/);
   await context.getMagpieAudio('Playing.', voice);
   assert.equal(attempts, 2);
+});
+
+test('the Magpie WAV cache bounds bytes, reuses hot replies and never truncates playback', async () => {
+  const voice = { voiceName: 'Aria', languageCode: 'en-US' };
+  const requests = [];
+  const context = fixture(async ({ text }) => { requests.push(text); return { audioBase64: 'AAAAAA==' }; });
+  // Use exact Blob sizes without allocating multi-megabyte buffers in a unit test.
+  let size = 1024 * 1024; context.pcmToWav = () => ({ size });
+  const read = text => context.getMagpieAudio(text, voice);
+  for (const key of ['a', 'b', 'c', 'd', 'a', 'e', 'a']) await read(key);
+  assert.deepEqual(requests, ['a', 'b', 'c', 'd', 'e']);
+  assert.equal(vm.runInContext('magpieAudioCache.size', context), 4);
+  await read('b'); assert.equal(requests.length, 6, 'oldest unused audio was evicted');
+  size = 5 * 1024 * 1024;
+  assert.equal((await read('long')).size, size);
+  assert.equal((await read('long')).size, size);
+  assert.equal(requests.length, 8, 'oversize playback is transient');
+  await read('a'); assert.equal(requests.length, 8, 'oversize audio left the hot entry intact');
+});
+
+test('deafening frees cached speech, even when a superseded response settles later', async () => {
+  const voice = { voiceName: 'Aria', languageCode: 'en-US' };
+  let finish;
+  const context = fixture(({ text }) => text === 'later' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({ audioBase64:'AAAAAA==' }));
+  const later = context.getMagpieAudio('later', voice);
+  assert.equal(context.getMagpieAudio('later', voice), later);
+  await context.getMagpieAudio('earlier', voice);
+  assert.equal(vm.runInContext('magpieAudioCache.size', context), 2);
+  context.isTtsMuted = true; context.stopAssistantSpeech();
+  assert.equal(vm.runInContext('magpieAudioCache.size', context), 0);
+  finish({ audioBase64: 'AAAAAA==' }); await later;
+  assert.equal(vm.runInContext('magpieAudioCache.size', context), 0);
 });
 
 test('cancelled synthesis cannot play stale audio or start a fallback voice', async () => {
@@ -157,6 +335,40 @@ test('Windows fallback cancellation settles the selected-engine promise without 
   context.stopAssistantSpeech();
   await pending;
   assert.equal(finished, 0);
+});
+
+test('a silent, failed or rejected reply never opens an unheard follow-up', async () => {
+  for (const reason of ['error', 'timeout', 'throw']) {
+    const { context, calls, timers } = acknowledgementFixture();
+    context.ttsEngine = 'windows';
+    context.showError = () => {};
+    if (reason === 'throw') context.speakWithSelectedEngine = async () => { throw Error('Windows did not start'); };
+    let followUps = 0;
+    const pending = context.speakResponseAndThen('Which app?', () => { followUps++; });
+    if (reason === 'error') calls.spoken[0].onerror({ error: 'synthesis-failed' });
+    if (reason === 'timeout') [...timers.values()].find(t => t.delay === 4000).callback();
+    assert.equal((await pending).status, 'failed');
+    assert.equal(context.currentState, 'idle');
+    assert.equal(followUps, 0);
+    assert.equal(timers.size, 0);
+  }
+});
+
+test('slow replies keep the long watchdog once started and ignore a stale startup timeout', async () => {
+  const { context, calls, timers } = acknowledgementFixture();
+  context.ttsEngine = 'windows';
+  let followUps = 0;
+  const pending = context.speakResponseAndThen('Which app?', () => { followUps++; });
+  const early = [...timers.values()].find(t => t.delay === 4000);
+  calls.spoken[0].onstart();
+  const count = calls.cancelled;
+  early.callback();
+  assert.equal(calls.cancelled, count);
+  assert.equal(followUps, 0);
+  calls.spoken[0].onend();
+  assert.equal((await pending).status, 'completed');
+  assert.equal(followUps, 1);
+  assert.equal(timers.size, 0);
 });
 
 test('a Windows watchdog settles the reply even when cancellation emits no native event', async () => {
@@ -454,9 +666,170 @@ test('superseded acknowledgement callbacks and aborts cannot interrupt the newer
   assert.deepEqual(calls.states, []);
 });
 
+test('an acknowledgement that never starts frees the result early without cutting off actual playback', async () => {
+  for (const state of ['silent', 'started', 'speaking']) {
+    const { context, calls, timers } = acknowledgementFixture();
+    let starts = 0;
+    const pending = context.speakAssistantAcknowledgement('Opening Notepad.', null, { onStart: () => starts++ });
+    const early = [...timers.values()][0], start = calls.spoken[0].onstart;
+    assert.equal(early.delay, 1500);
+    const cancelled = calls.cancelled;
+    if (state === 'started') start();
+    if (state === 'speaking') context.synthesis.speaking = true;
+    early.callback();
+    if (state === 'silent') {
+      assert.equal(await pending, false);
+      start();
+      assert.equal(starts, 0);
+      assert.equal(calls.cancelled, cancelled + 1);
+    } else {
+      assert.equal(calls.cancelled, cancelled);
+      assert.equal([...timers.values()][0].delay, 5000);
+      calls.spoken[0].onend();
+      assert.equal(await pending, true);
+    }
+    assert.equal(timers.size, 0);
+  }
+});
+
+test('a ready Windows answer replaces only its own silent, unstarted acknowledgement', async () => {
+  for (const state of ['queued', 'started', 'speaking', 'unknown', 'other', 'empty', 'no-signal', 'no-voice']) {
+    const { context, calls, timers } = acknowledgementFixture();
+    context.ttsEngine = 'windows';
+    context.synthesis.speaking = state === 'speaking';
+    if (state === 'unknown') delete context.synthesis.speaking;
+    if (state === 'no-voice') context.synthesis.getVoices = () => [];
+    const signal = state === 'no-signal' ? undefined : new AbortController().signal;
+    let starts = 0;
+    const pending = context.speakAssistantAcknowledgement('Opening Notepad.', signal, { onStart: () => starts++ });
+    const { onstart, onend } = calls.spoken[0];
+    const timeout = [...timers.values()][0].callback;
+    if (state === 'started') onstart();
+    const before = calls.cancelled;
+    context.prepareAssistantResponseSpeech(state === 'empty' ? ' ' : 'Notepad is open.', {
+      signal: state === 'other' ? new AbortController().signal : signal
+    });
+    if (state !== 'queued') {
+      assert.equal(calls.cancelled, before, state);
+      onend();
+      assert.equal(await pending, true, state);
+    } else {
+      assert.equal(calls.cancelled, before + 1);
+      assert.equal(await pending, false);
+      const answer = context.speakResponse('Notepad is open.');
+      assert.equal(calls.spoken.length, 2);
+      const duringAnswer = calls.cancelled;
+      onstart(); onend(); timeout();
+      assert.equal(calls.cancelled, duringAnswer, 'late events cannot cancel the result');
+      assert.equal(starts, 0);
+      calls.spoken[1].onstart();
+      calls.spoken[1].onend();
+      assert.equal((await answer).status, 'completed');
+    }
+    assert.equal(calls.remote, 0);
+    assert.equal(timers.size, 0);
+  }
+});
+
+test('only usable, ready audio can replace a queued acknowledgement while preparing Magpie', async () => {
+  for (const state of ['ready', 'failed', 'cancelled', 'started', 'changed-voice', 'newer']) {
+    const { context, calls } = acknowledgementFixture();
+    context.synthesis.speaking = false;
+    let resolveAudio;
+    context.window.electronAPI.nvidiaTtsSynthesize = () => new Promise(resolve => { resolveAudio = resolve; });
+    const signal = new AbortController().signal;
+    const pending = context.speakAssistantAcknowledgement('Checking the volume.', signal);
+    const prepared = context.prepareAssistantResponseSpeech('System volume is 75%.', { signal });
+    assert.equal(typeof calls.spoken[0].onend, 'function', 'do not preempt before speech is ready');
+    if (state === 'cancelled') context.discardPreparedAssistantSpeech(prepared);
+    if (state === 'started') calls.spoken[0].onstart();
+    if (state === 'changed-voice') context.getSelectedNvidiaVoiceConfig = () => ({ voiceName: 'Jason', languageCode: 'en-US' });
+    const newer = state === 'newer' && context.speakAssistantAcknowledgement('Opening Chrome.', new AbortController().signal);
+    const before = calls.cancelled;
+    resolveAudio({ audioBase64: state === 'failed' ? '' : 'AAAAAA==' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.cancelled, before + Number(state === 'ready'), state);
+    if (state === 'newer') {
+      calls.spoken[1].onend();
+      assert.equal(await newer, true);
+    } else if (state !== 'ready') calls.spoken[0].onend();
+    assert.equal(await pending, !['ready', 'newer'].includes(state));
+    context.discardPreparedAssistantSpeech(prepared);
+  }
+});
+
+test('an already cached first chunk can replace a silent queue without prefetching private replies', async () => {
+  for (const state of ['ready', 'pending', 'no-cache', 'started', 'other', 'new-voice', 'sensitive', 'reset']) {
+    const { context, calls } = acknowledgementFixture();
+    context.synthesis.speaking = false;
+    let requests = 0, release;
+    const text = 'Added the next rehearsal to your checklist.';
+    context.window.electronAPI.nvidiaTtsSynthesize = () => {
+      requests++;
+      return new Promise(resolve => { release = () => resolve({ audioBase64: 'AAAAAA==' }); });
+    };
+    const cached = state !== 'no-cache' && context.getMagpieAudio(text, context.getSelectedNvidiaVoiceConfig());
+    if (cached && state !== 'pending') { release(); await cached; }
+    const signal = new AbortController().signal;
+    const pending = context.speakAssistantAcknowledgement('Adding that.', signal);
+    if (state === 'started') calls.spoken[0].onstart();
+    if (state === 'new-voice') context.getSelectedNvidiaVoiceConfig = () => ({ voiceName: 'Jason', languageCode: 'en-US' });
+    if (state === 'reset') context.resetMagpieAudio();
+    const before = calls.cancelled;
+    assert.equal(context.prepareAssistantResponseSpeech(text, {
+      signal: state === 'other' ? new AbortController().signal : signal, memorySensitive: state === 'sensitive'
+    }), null);
+    assert.equal(requests, Number(!!cached), state);
+    assert.equal(calls.cancelled - before, Number(state === 'ready'), state);
+    if (state !== 'ready') calls.spoken[0].onend();
+    assert.equal(await pending, state !== 'ready', state);
+    if (state === 'pending') { release(); await cached; }
+    if (state === 'ready') {
+      context.playSpeechChunk = async (_blob, options) => { options.onFinal(); return true; };
+      assert.equal((await context.speakResponse(text)).status, 'completed');
+      assert.equal(requests, 1);
+    }
+  }
+});
+
+test('changing credentials resets the voice fallback and detaches in-flight generic receipts', async () => {
+  const { context } = acknowledgementFixture();
+  const releases = [], keys = [];
+  context.window.electronAPI.nvidiaTtsSynthesize = ({ apiKey }) => {
+    keys.push(apiKey);
+    return new Promise(resolve => releases.push(() => resolve({ audioBase64: 'AAAAAA==' })));
+  };
+  const text = 'System volume is 75%.';
+  const handle = context.prepareAssistantResponseSpeech(text);
+  vm.runInContext('magpieUnavailableUntil = Date.now() + 100000', context);
+  context.nvidiaApiKey = 'replacement';
+  context.resetMagpieAudio();
+  assert.equal(vm.runInContext('magpieUnavailableUntil', context), 0);
+  const replacement = context.getMagpieAudio(text, context.getSelectedNvidiaVoiceConfig());
+  assert.deepEqual(keys, ['test', 'replacement']);
+  releases[1]();
+  await replacement;
+  releases[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  const played = [];
+  context.playSpeechChunk = async (blob, options) => { played.push(blob); options.onFinal(); return true; };
+  assert.equal((await context.speakResponse(text, { preparedSpeech: handle })).status, 'completed');
+  assert.equal(played[0], await replacement);
+  assert.equal(keys.length, 2);
+});
+
+test('verified already-playing and already-paused receipts are ready for speech during acknowledgment', () => {
+  const { context } = acknowledgementFixture();
+  for (const text of ['Music is already playing.', 'Playback is already paused.', 'Music is already playing. System volume is 75%.']) {
+    assert.equal(context.isReusableAssistantSpeechReceipt(text), true, text);
+  }
+  assert.equal(context.isReusableAssistantSpeechReceipt('Music is already playing. Playing a personal track.'), false);
+});
+
 test('acknowledgement watchdog releases the final reply if Windows never emits completion', async () => {
   const { context, calls, timers } = acknowledgementFixture();
   const pending = context.speakAssistantAcknowledgement('On it.');
+  calls.spoken[0].onstart();
   const watchdog = [...timers.values()][0];
   assert.equal(watchdog.delay, 5000);
   const beforeTimeout = calls.cancelled;
@@ -474,6 +847,7 @@ test('contextual acknowledgement allows the selected slow speech rate and still 
   const pending = context.speakAssistantAcknowledgement("I'll start Spotify and set the volume to 75 percent.").then(result => { settled = true; return result; });
   assert.equal(calls.spoken.length, 1, 'Context speech still starts synchronously');
   assert.equal(calls.spoken[0].rate, 0.8);
+  calls.spoken[0].onstart();
   const watchdog = [...timers.values()][0];
   assert.ok(watchdog.delay > 5000 && watchdog.delay <= 12000);
   await Promise.resolve(); assert.equal(settled, false);
@@ -481,6 +855,7 @@ test('contextual acknowledgement allows the selected slow speech rate and still 
   assert.equal(timers.size, 0); assert.equal(calls.remote, 0);
 
   const stalled = context.speakAssistantAcknowledgement('word '.repeat(100));
+  calls.spoken.at(-1).onstart();
   assert.equal([...timers.values()][0].delay, 12000);
   [...timers.values()][0].callback(); assert.equal(await stalled, false);
 });

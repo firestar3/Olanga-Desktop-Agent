@@ -37,6 +37,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('sports-open-settings', handler);
     return () => ipcRenderer.removeListener('sports-open-settings', handler);
   },
+  setQuietReply: (value) => ipcRenderer.send('status-overlay-quiet-reply', value),
+  onQuietCommand: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, text, id) => callback(text, id);
+    ipcRenderer.on('quiet-command', handler);
+    return () => ipcRenderer.removeListener('quiet-command', handler);
+  },
+  onQuietStop: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, id) => { if (Number.isSafeInteger(id) && id > 0) callback(id); };
+    ipcRenderer.on('quiet-stop', handler);
+    return () => ipcRenderer.removeListener('quiet-stop', handler);
+  },
   onQuickAction: (callback) => {
     const handler = (_event, action) => callback(action);
     ipcRenderer.on('quick-action-run', handler);
@@ -133,9 +146,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openExternal: (url) => ipcRenderer.send('open-external', url),
   playSpotify: (type, term) => ipcRenderer.invoke('play-spotify', { type, term }),
   reloadSpotify: () => ipcRenderer.invoke('reload-spotify'),
+  hasVolumeWorker: typeof process !== 'undefined' && process.argv?.includes('--olanga-volume-worker') === true,
+  hasSpeechWorker: typeof process !== 'undefined' && process.argv?.includes('--olanga-speech-worker') === true,
   mediaControl: (cmd, spotifyOnly, level) => ipcRenderer.invoke('media-control', cmd, spotifyOnly, level),
   cancelMedia: () => ipcRenderer.send('media-cancel'),
-  openApp: (appName) => ipcRenderer.invoke('open-app', appName),
+  openApp: (appName, options) => options?.prepareVolume === true
+    ? ipcRenderer.invoke('open-app', appName, true)
+    : ipcRenderer.invoke('open-app', appName),
+  openBoxScore: payload => ipcRenderer.invoke('open-box-score', payload),
+  readNbaScore: payload => ipcRenderer.invoke('read-nba-score', payload),
+  openSite: payload => ipcRenderer.invoke('open-site', payload),
   listAppCapabilities: () => ipcRenderer.invoke('list-app-capabilities'),
   checkRelease: () => ipcRenderer.invoke('check-release'),
   getUpdateState: () => ipcRenderer.invoke('update-state'),
@@ -154,6 +174,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   fetchNewsBundle: (payload) => ipcRenderer.invoke('fetch-news-bundle', payload),
   nvidiaTtsConfig: (payload) => ipcRenderer.invoke('nvidia-tts-config', payload),
   nvidiaTtsSynthesize: (payload) => ipcRenderer.invoke('nvidia-tts-synthesize', payload),
+  nvidiaTtsCancel: (requestId) => ipcRenderer.send('nvidia-tts-cancel', requestId),
   providerGenerate: (payload) => ipcRenderer.invoke('provider-generate', payload),
   // Partial text arrives as events; the invoke result is the authoritative full reply.
   providerStream: (payload, onText) => {

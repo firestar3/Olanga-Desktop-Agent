@@ -10,6 +10,21 @@
   <script src="status-indicator.js" defer></script>
 </head>
 <body data-state="off">
+  <section id="quietReply" aria-label="Olanga reply" hidden>
+    <header>
+      <button type="button" id="replyOpen" aria-label="Open Olanga" title="Open Olanga">Olanga</button>
+      <button type="button" id="replyDismiss" aria-label="Dismiss reply" title="Dismiss (Esc)">×</button>
+    </header>
+    <p id="replyText" role="status" aria-atomic="true" tabindex="0"></p>
+    <form id="replyForm">
+      <input type="text" id="replyInput" aria-label="Reply to Olanga" placeholder="Reply to Olanga" maxlength="1000" autocomplete="off" spellcheck="false" />
+      <button type="submit" aria-label="Send reply" title="Send (Enter)" disabled>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+      </button>
+    </form>
+    <button type="button" id="replyStop" hidden>Stop request</button>
+    <button type="button" id="replyReview" hidden>Review in Olanga</button>
+  </section>
   <section id="sportsCard" aria-label="NBA scores" hidden>
     <button id="sportsHandle" type="button" aria-label="Tuck scores away" aria-controls="sportsContent" aria-expanded="true" title="Drag down to tuck away. Drag up to show. Click to toggle." hidden><span aria-hidden="true"></span></button>
     <div id="sportsContent">
@@ -32,6 +47,7 @@
   <section id="quickMenu" role="dialog" aria-labelledby="menuTitle" aria-describedby="menuHint" hidden>
     <header class="menu-heading">
       <h1 id="menuTitle">Olanga</h1><p id="statusText" role="status">Ready</p>
+      <button type="button" id="replyCompose" hidden>Type</button>
     </header>
     <div id="quickActions" class="quick-actions" aria-label="Your five shortcuts"></div>
     <div class="utility-actions">

@@ -37,7 +37,7 @@ test('every current app fast intent has a known adapter and aliases share identi
 });
 
 test('known names select static targets and successful launch requires window identity', async () => {
-  const { controller, workers } = fixture();
+  const { controller, workers } = fixture({ idleTimeoutMs: 0 });
   const opening = controller.open('Google Chrome');
   assert.equal(workers[0].request.operation, 'open');
   assert.equal(workers[0].request.app.id, 'chrome');
@@ -56,6 +56,102 @@ test('known names select static targets and successful launch requires window id
     assert.equal((await pending).ok, false);
   }
   controller.dispose();
+});
+
+test('one warm helper confirms four distinct layout steps without sharing request state or listeners', async () => {
+  const { controller, workers } = fixture();
+  const bounds = { left: 0, top: 0, right: 500, bottom: 800 };
+  for (const [name, layout, appId] of [['Chrome', 'left', 'chrome'], ['Notepad', 'right', 'notepad']]) {
+    const open = controller.open(name);
+    assert.equal(workers.length, 1);
+    const worker = workers[0];
+    const openId = worker.request.id;
+    worker.dispatched();
+    worker.reply(verified(appId));
+    assert.equal((await open).dispatched, true);
+    const move = controller.arrange({ appName: name, layout });
+    assert.equal(workers.length, 1);
+    assert.ok(worker.request.id > openId);
+    assert.equal(worker.request.app.id, appId);
+    assert.equal(worker.request.layout, layout);
+    worker.reply(verified(appId, { status: 'arranged', layout, bounds }));
+    const result = await move;
+    assert.equal(result.ok, true);
+    assert.equal(result.dispatched, false);
+    assert.equal(worker.stdout.listenerCount('data'), 1);
+    assert.equal(worker.listenerCount('close'), 1);
+    assert.equal(worker.killed, undefined);
+  }
+  controller.dispose();
+  assert.equal(workers[0].killed, true);
+});
+
+test('a stale receipt, cancellation, stream failure and idle exit retire only the associated app worker', async () => {
+  const { controller, workers } = fixture();
+  const first = controller.open('Chrome');
+  const id = workers[0].request.id;
+  workers[0].reply(verified());
+  await first;
+  const second = controller.open('Notepad');
+  workers[0].stdout.write(JSON.stringify({ id, result: verified() }) + '\n');
+  assert.equal((await second).status, 'invalid-result');
+  assert.equal(workers[0].killed, true);
+  const third = controller.open('Chrome');
+  workers[1].reply(verified());
+  await third;
+  workers[1].emit('close', 0);
+  const next = controller.open('Chrome');
+  workers[2].reply(verified());
+  await next;
+  const cancel = controller.arrange({ appName: 'Chrome', layout: 'left' });
+  workers[2].dispatched();
+  controller.cancel();
+  const cancelled = await cancel;
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.dispatched, true);
+  const replacement = controller.open('Chrome');
+  workers[2].emit('close', 0);
+  workers[2].stdout.write('not a reply\n');
+  assert.equal(workers[3].killed, undefined);
+  workers[3].stdout.emit('error', Error('broken pipe'));
+  assert.equal((await replacement).status, 'helper-error');
+  assert.equal(workers[3].killed, true);
+  controller.dispose();
+});
+
+test('only one idle app worker survives concurrent jobs and its expiry never kills an active request', async () => {
+  const { controller, workers } = fixture({ idleTimeoutMs: 15 });
+  const one = controller.open('Chrome'), two = controller.open('Notepad');
+  assert.equal(workers.length, 2);
+  workers[0].reply(verified());
+  workers[1].reply(verified('notepad'));
+  await Promise.all([one, two]);
+  assert.equal(workers[0].killed, undefined);
+  assert.equal(workers[1].killed, true);
+  const three = controller.open('Chrome');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(workers[0].killed, undefined);
+  workers[0].reply(verified());
+  await three;
+  const search = controller.open('Example Editor');
+  assert.equal(workers.length, 3);
+  assert.equal(workers[2].request.operation, 'search');
+  workers[2].reply({ ok: true, verified: false, message: 'Sent.' });
+  await search;
+  assert.equal(workers[2].killed, true);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(workers[0].killed, true);
+  controller.dispose();
+});
+
+test('Windows app helper accepts multiple independent read-only empty catalog checks without inspecting any windows', { skip: process.platform !== 'win32' }, () => {
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const helper = path.resolve(__dirname, '../../desktop/app-helper.ps1');
+  const input = [21, 22, 23, 24].map(id => JSON.stringify({ id, operation: 'discover', apps: [] })).join('\n') + '\n';
+  const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper, '-KeepAlive'], { input, encoding: 'utf8', timeout: 60000, windowsHide: true });
+  const receipts = output.trim().split(/\r?\n/).map(line => JSON.parse(line));
+  assert.deepEqual(receipts.map(item => item.id), [21, 22, 23, 24]);
+  for (const receipt of receipts) { assert.equal(receipt.result.ok, true); assert.deepEqual(receipt.result.apps, []); }
 });
 
 test('missing known app is an honest failure and never falls back to Search', async () => {
@@ -146,6 +242,31 @@ test('arrangement accepts only static layouts and known adapters', async () => {
   assert.equal((await incorrect).ok, false);
 });
 
+test('follow-up layout checks the adapter, process and window both before dispatch and on readback', async () => {
+  const { controller, workers } = fixture({ idleTimeoutMs: 0 });
+  const expectedWindow = { appId: 'chrome', processId: 123, windowHandle: '456' };
+  const request = { appName: 'Google Chrome', layout: 'left' };
+  for (const bad of [null, {}, [], { ...expectedWindow, appId: 'edge' }, { ...expectedWindow, processId: -1 },
+    { ...expectedWindow, processId: 1.2 }, { ...expectedWindow, windowHandle: 456 }, { ...expectedWindow, windowHandle: '456,123' }]) {
+    const result = await controller.arrange({ ...request, expectedWindow: bad });
+    assert.equal(result.status, 'invalid-window');
+  }
+  assert.equal(workers.length, 0);
+  for (const changed of [{ processId: 987 }, { windowHandle: '987' }, null]) {
+    const promise = controller.arrange({ ...request, expectedWindow: { ...expectedWindow, title: 'Private' } });
+    const worker = workers.at(-1);
+    assert.deepEqual(worker.request.expectedWindow, expectedWindow);
+    worker.reply(verified('chrome', { status: 'arranged', layout: 'left', bounds: { left: 0, top: 0, right: 500, bottom: 800 }, ...changed }));
+    const result = await promise;
+    assert.equal(result.ok, !changed);
+    if (changed) {
+      assert.equal(result.status, 'window-changed');
+      assert.equal(result.dispatched, true);
+    }
+  }
+  controller.dispose();
+});
+
 test('discovery is read-only, distinguishes unavailable apps, and survives turn cancellation', async () => {
   const { controller, workers } = fixture();
   const pending = controller.listCapabilities();
@@ -167,7 +288,7 @@ test('Windows app helper and its native interop compile without issuing an actio
   assert.equal(output.trim(), '');
 });
 
-test('native arrangement stops if restoration changes window identity or introduces ambiguity', { skip: process.platform !== 'win32' }, () => {
+test('native arrangement and focus honor changing windows and the foreground app', { skip: process.platform !== 'win32' }, () => {
   const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const helper = path.resolve(__dirname, '../../desktop/app-helper.ps1').replace(/'/g, "''");
   // Execute the production PowerShell orchestration with fake native methods;
@@ -180,7 +301,10 @@ using System;
 public static class OlangaAppNative {
   public class Rect { public int Left=0, Top=0, Right=1000, Bottom=800; }
   public static bool Restored; public static int Moves;
-  public static IntPtr GetForegroundWindow() { return new IntPtr(100); }
+  public static int Foreground = 100;
+  public static int FocusCalls = 0;
+  public static IntPtr GetForegroundWindow() { return new IntPtr(Foreground); }
+  public static bool Focus(long handle) { FocusCalls++; return true; }
   public static Rect WorkArea(long handle) { return new Rect(); }
   public static bool ShowWindowAsync(IntPtr handle,int command) { Restored=true; return true; }
   public static bool SetWindowPos(IntPtr handle,IntPtr after,int x,int y,int width,int height,uint flags) { Moves++; return true; }
@@ -196,6 +320,10 @@ function Resolve-AppTarget($App) { return @{ kind='executable'; path='fixture.ex
 function Send-Dispatched($Request) { $script:dispatched++ }
 function Start-Sleep { param($Milliseconds) }
 function Get-AppWindows($App,$Target) {
+  $script:reads++
+  if ($script:scenario -eq 'open-other-app') { [OlangaAppNative]::Foreground=200 }
+  if ($script:scenario -eq 'open-replaced' -and $script:reads -gt 1) { return @(@{ Handle=999; ProcessId=123 }) }
+  if ($script:scenario -eq 'open-ambiguous') { return @(@{ Handle=100; ProcessId=123 },@{ Handle=101; ProcessId=123 }) }
   if ([OlangaAppNative]::Restored) {
     if ($script:scenario -eq 'missing') { return @() }
     if ($script:scenario -eq 'process') { return @(@{ Handle=100; ProcessId=999 }) }
@@ -206,19 +334,47 @@ function Get-AppWindows($App,$Target) {
   return @(@{ Handle=100; ProcessId=123 })
 }
 $results = @()
-foreach ($script:scenario in @('stable','missing','process','handle','multiple','after-move')) {
+foreach ($script:scenario in @('stable','missing','process','handle','multiple','after-move','previous-handle','previous-process','previous-app','pinned')) {
   [OlangaAppNative]::Restored=$false; [OlangaAppNative]::Moves=0; $script:dispatched=0
-  $receipt = Invoke-KnownApp @{ operation='arrange'; layout='left'; app=@{ id='fixture'; name='Fixture' } }
-  $results += @{ scenario=$script:scenario; receipt=$receipt; moves=[OlangaAppNative]::Moves; dispatched=$script:dispatched }
+  $request = @{ operation='arrange'; layout='left'; app=@{ id='fixture'; name='Fixture' } }
+  if ($script:scenario -like 'previous-*' -or $script:scenario -eq 'pinned') {
+    $request.expectedWindow = @{ appId='fixture'; windowHandle='100'; processId=123 }
+    if ($script:scenario -eq 'previous-handle') { $request.expectedWindow.windowHandle = '999' }
+    if ($script:scenario -eq 'previous-process') { $request.expectedWindow.processId = 999 }
+    if ($script:scenario -eq 'previous-app') { $request.expectedWindow.appId = 'another' }
+  }
+  $receipt = Invoke-KnownApp $request
+  $results += @{ scenario=$script:scenario; receipt=$receipt; moves=[OlangaAppNative]::Moves; restored=[OlangaAppNative]::Restored; dispatched=$script:dispatched }
+}
+foreach ($script:scenario in @('open-stable','open-replaced','open-other-app','open-ambiguous')) {
+  [OlangaAppNative]::Restored=$false
+  [OlangaAppNative]::Foreground=50
+  [OlangaAppNative]::FocusCalls=0
+  $script:reads=0
+  $receipt=Invoke-KnownApp @{ operation='open'; app=@{ id='fixture'; name='Fixture' } }
+  $results += @{ scenario=$script:scenario; receipt=$receipt; focusCalls=[OlangaAppNative]::FocusCalls }
 }
 $results | ConvertTo-Json -Depth 6 -Compress
 `;
   const output = execFileSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   const results = JSON.parse(output.trim());
-  assert.equal(results.length, 6);
+  assert.equal(results.length, 14);
   for (const result of results) {
+    if (result.scenario.startsWith('open-')) {
+      assert.equal(result.focusCalls, result.scenario === 'open-stable' ? 1 : 0, result.scenario);
+      assert.equal(result.receipt.ok, result.scenario !== 'open-replaced');
+      if (result.scenario === 'open-replaced') assert.equal(result.receipt.status, 'window-changed');
+      continue;
+    }
+    if (result.scenario.startsWith('previous-')) {
+      assert.equal(result.receipt.status, 'window-changed');
+      assert.equal(result.dispatched, 0);
+      assert.equal(result.restored, false);
+      assert.equal(result.moves, 0);
+      continue;
+    }
     assert.equal(result.dispatched, 1);
-    if (result.scenario === 'stable') { assert.equal(result.receipt.ok, true); assert.equal(result.moves, 1); }
+    if (['stable', 'pinned'].includes(result.scenario)) { assert.equal(result.receipt.ok, true); assert.equal(result.moves, 1); }
     else {
       assert.equal(result.receipt.ok, false, result.scenario);
       assert.equal(result.receipt.status, 'window-changed');

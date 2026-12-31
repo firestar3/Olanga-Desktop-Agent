@@ -9,5 +9,4 @@
 .notes-history-dialog .workspace-item { overflow-wrap: anywhere; }
 .notes-recovery-notice { padding: 10px 14px; font-size: 13px; }
 .notes-recovery-notice button { margin-left: 8px; }
-.timer-resume-btn { color: var(--accent-light); background: var(--bg-secondary); border: 1px solid var(--border-color, rgba(255,255,255,.15)); border-radius: 7px; padding: 6px 10px; font: 600 12px var(--font); }
 @media (max-width: 520px) { .backup-center-dialog, .notes-history-dialog { width: calc(100vw - 20px); padding: 18px; } .backup-center-dialog .workspace-actions { flex-wrap: wrap; } }

@@ -7,6 +7,7 @@ function harness(options = {}) {
   const calls = { opened: 0, hidden: 0, restored: 0, cleared: 0, suspended: [] };
   let handler, poll;
   const context = vm.createContext({
+    isolatedFixture: options.isolated === true,
     AbortController, Error, Promise, setTimeout: fn => { queueMicrotask(fn); return 1; },
     app: { on() {} },
     setInterval: fn => { poll = fn; return 1; }, clearInterval: () => calls.cleared++,
@@ -36,6 +37,13 @@ test('cancelling clipboard wait settles immediately and releases the next screen
   assert.equal(h.calls.restored, 1); assert.deepEqual(h.calls.suspended, [true, false]);
   const next = h.request(); await tick(); h.cancel(); assert.equal(await next, null);
   assert.equal(h.calls.opened, 2);
+});
+test('cancelling a simulated selection leaves hidden-test overlays suspended', async () => {
+  const h = harness({ isolated: true });
+  const pending = h.request(); await tick(); h.cancel();
+  assert.equal(await pending, null);
+  assert.deepEqual(h.calls.suspended, [true, true]);
+  assert.equal(h.calls.cleared, 1);
 });
 test('clipboard failures settle the selection and restore the window instead of throwing from the timer', async () => {
   const h = harness({ clipboardError: true }); const pending = h.request(); await tick();

@@ -13,6 +13,30 @@ function event({ id = '401000001', state = 'in', name, start = '2026-10-28T23:00
 }
 const response = payload => ({ ok: true, headers: { get: () => null }, text: async () => JSON.stringify(payload) });
 async function settle() { for (let i = 0; i < 35; i++) await Promise.resolve(); }
+test('a one-off box score lookup never chooses pregame, delayed, stale live or unrelated teams and starts no polling', async () => {
+  const clock = fakeClock(), calls = [];
+  const events = [
+    event({ id: '1', state: 'post', start: '2026-10-25T23:00:00Z' }),
+    event({ id: '2', state: 'pre', start: '2026-10-29T23:00:00Z' }),
+    event({ id: '3', state: 'in' }),
+    event({ id: '4', state: 'post', home: 'NY', start: '2026-10-28T23:15:00Z' }),
+    event({ id: '5', state: 'in', name: 'STATUS_DELAYED' }),
+    event({ id: '6', state: 'in', start: '2026-10-26T23:00:00Z' })
+  ];
+  const service = createSportsService({ ...clock, fetchImpl: async url => { calls.push(url); return response({ events }); } });
+  const signal = new AbortController().signal;
+  assert.equal(await service.findBoxScore('gs','latest',signal), '3');
+  assert.equal(await service.findBoxScore('gs','final',signal), '1');
+  events.splice(2, 1);
+  assert.equal(await service.findBoxScore('gs','latest',signal), '1');
+  assert.equal(await service.findBoxScore('gs','live',signal), null);
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(url => url.endsWith('/teams/gs/schedule')));
+  assert.equal(clock.jobs.size, 0);
+  assert.equal(service.getSnapshot().state, 'idle');
+  service.dispose();
+});
+
 function fakeClock(start = NOW) {
   let time = start, id = 0;
   const jobs = new Map();
@@ -40,6 +64,46 @@ function fixture(t, fetcher = url => response({ events: url.includes('dates=2026
   t.after(() => service.dispose());
   return { clock, updates, requests, service, async start(team = 'gs') { service.configure({ enabled: true, team }); service.setActive(true); return service.refresh(); } };
 }
+
+test('a fresh live score supplies the requested game without a second network request', async t => {
+  const f = fixture(t);
+  await f.start();
+  const count = f.requests.length;
+  const signal = new AbortController().signal;
+  assert.equal(await f.service.findBoxScore('gs', 'latest', signal), '401000001');
+  assert.equal(await f.service.findBoxScore('gs', 'live', signal), '401000001');
+  assert.equal(f.requests.length, count);
+  assert.equal(await f.service.findBoxScore('gs', 'final', signal), null);
+  assert.equal(f.requests.length, count + 1);
+});
+
+test('one-off scores can read the other team, a prior final or the next scheduled game without changing the card', async t => {
+  const f = fixture(t, url => response({ events: url.includes('schedule') ? [
+    event({ id: '21', state: 'post', start: '2026-10-25T22:00:00Z' }),
+    event({ id: '22', state: 'post', start: '2026-10-27T22:00:00Z' }),
+    event({ id: '23', state: 'pre', start: '2026-10-30T22:00:00Z' }),
+    event({ id: '24', state: 'pre', start: '2026-10-29T22:00:00Z' }),
+    event({ id: '25', state: 'pre', start: '2026-10-29T19:00:00Z', name: 'STATUS_POSTPONED' }),
+    event({ id: '26', state: 'in', start: '2026-10-12T21:00:00Z' }),
+    event({ id: '27', state: 'in', start: '2026-10-28T23:00:00Z', home: 'BOS', away: 'NY' })
+  ] : [event()] }));
+  await f.start();
+  const snapshot = f.service.getSnapshot(), count = f.requests.length;
+  const signal = new AbortController().signal;
+  const game = await f.service.findScore('gs', 'latest', signal);
+  assert.equal(game.home.score, 72);
+  game.home.score = 500;
+  assert.equal(f.requests.length, count);
+  assert.equal((await f.service.findScore('lal', 'final', signal)).id, '22');
+  assert.equal((await f.service.findScore('lal', 'next', signal)).id, '24');
+  assert.equal(await f.service.findScore('lal', 'live', signal), null);
+  f.clock.jump(16000);
+  assert.equal((await f.service.findScore('gs', 'latest', signal)).id, '22', 'the live card expired');
+  assert.deepEqual(f.service.getSnapshot(), snapshot);
+  assert.equal(f.clock.jobs.size, 1);
+  await assert.rejects(f.service.findScore('gs', 'all', signal));
+  await assert.rejects(f.service.findBoxScore('gs', 'next', signal));
+});
 
 test('all NBA teams are selectable; preferences are strictly normalized and cannot inject URLs', () => {
   assert.equal(NBA_TEAMS.length, 30); assert.equal(new Set(NBA_TEAMS.map(team => team.id)).size, 30);
@@ -176,6 +240,101 @@ test('manual refresh is coalesced and throttled, without moving the next automat
   assert.deepEqual(f.clock.delays(), [15000]);
   await f.clock.advance(5000); await f.service.refresh(); assert.equal(f.requests.length, 4);
   assert.deepEqual(f.clock.delays(), [15000]);
+});
+
+test('a confirmed live game today does not wait for a stalled feed for yesterday', async t => {
+  let release, readLate = false;
+  const f = fixture(t, url => url.includes('dates=20261028')
+    ? response({ events: [event()] })
+    : new Promise(resolve => { release = resolve; }));
+  const initial = f.start();
+  await settle();
+  assert.equal(f.service.getSnapshot().game?.id, '401000001');
+  assert.equal(f.service.getSnapshot().refreshing, false);
+  assert.equal(f.requests[1].options.signal.aborted, true);
+  assert.deepEqual(f.clock.delays(), [15000]);
+  const signal = new AbortController().signal;
+  assert.equal(await f.service.findBoxScore('gs', 'latest', signal), '401000001');
+  assert.equal(f.requests.length, 2, 'the score is ready for a voice request without another fetch');
+  release({ ok: true, text: async () => { readLate = true; return '{}'; } });
+  await initial;
+  await settle();
+  assert.equal(readLate, false);
+  assert.equal(f.service.getSnapshot().stale, false);
+});
+
+test('a scheduled game today still waits for an in-progress game from the previous evening', async t => {
+  let release;
+  const f = fixture(t, url => url.includes('dates=20261029')
+    ? response({ events: [event({ id: '2', state: 'pre', start: '2026-10-29T22:00:00Z' })] })
+    : new Promise(resolve => { release = resolve; }));
+  f.clock.jump(6 * 3600000);
+  const initial = f.start();
+  await settle();
+  assert.equal(f.service.getSnapshot().refreshing, true);
+  release(response({ events: [event({ id: '1', start: '2026-10-29T03:30:00Z' })] }));
+  await initial;
+  assert.equal(f.service.getSnapshot().game.id, '1');
+  assert.equal(f.service.getSnapshot().game.state, 'live');
+});
+
+test('concurrent lookups share a team schedule only until completion and keep separate results', async t => {
+  const pending = [];
+  const f = fixture(t, () => new Promise(resolve => pending.push(resolve)));
+  const signal = new AbortController().signal;
+  const current = f.service.findScore('gs', 'latest', signal);
+  const live = f.service.findScore('gs', 'live', signal);
+  const final = f.service.findBoxScore('gs', 'final', signal);
+  const other = f.service.findScore('bos', 'latest', signal);
+  assert.equal(f.requests.length, 2);
+  pending[0](response({ events: [event(), event({ id: '2', state: 'post', start: '2026-10-27T23:00:00Z' })] }));
+  pending[1](response({ events: [] }));
+  (await current).home.score = 0;
+  assert.equal((await live).home.score, 72);
+  assert.equal(await final, '2');
+  assert.equal(await other, null);
+  const next = f.service.findScore('gs', 'latest', signal);
+  assert.equal(f.requests.length, 3, 'a new question after completion checks again');
+  pending[2](response({ events: [event({ homeScore: 77 })] }));
+  assert.equal((await next).home.score, 77);
+  assert.equal(f.clock.jobs.size, 0);
+});
+
+test('cancelling one score leaves the other reader active and disposing clears all deadlines', async t => {
+  const f = fixture(t, () => new Promise(() => {}));
+  const a = new AbortController(), b = new AbortController();
+  const first = f.service.findScore('gs', 'latest', a.signal);
+  const second = f.service.findBoxScore('gs', 'live', b.signal);
+  a.abort();
+  await assert.rejects(first);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].options.signal.aborted, false);
+  b.abort();
+  await assert.rejects(second);
+  assert.equal(f.requests[0].options.signal.aborted, true);
+  assert.equal(f.clock.jobs.size, 0);
+  const replacement = f.service.findScore('gs', 'live', new AbortController().signal);
+  assert.equal(f.requests.length, 2);
+  f.service.dispose();
+  assert.equal(f.requests[1].options.signal.aborted, true);
+  await assert.rejects(replacement);
+  assert.equal(f.clock.jobs.size, 0);
+});
+
+test('hiding the live card cannot cancel a simultaneous spoken score request', async t => {
+  let release;
+  const f = fixture(t, url => url.includes('schedule') ? new Promise(resolve => { release = resolve; }) : response({ events: [] }));
+  const refresh = f.start();
+  await settle();
+  const query = f.service.findScore('gs', 'latest', new AbortController().signal);
+  assert.equal(f.requests.length, 3);
+  f.service.setActive(false);
+  assert.equal(f.requests[2].options.signal.aborted, false);
+  await refresh;
+  release(response({ events: [event()] }));
+  assert.equal((await query).home.score, 72);
+  assert.equal(f.service.getSnapshot().game, null);
+  assert.equal(f.clock.jobs.size, 0);
 });
 
 test('a failed yesterday feed cannot hide a verified live game from today', async t => {
@@ -344,6 +503,44 @@ test('caller mutations and callback errors cannot corrupt service state or stop 
   const clock = fakeClock(); const service = createSportsService({ ...clock, onUpdate() { throw new Error('view'); }, fetchImpl: async () => response({ events: [] }) });
   t.after(() => service.dispose()); service.configure({ enabled: true }); service.setActive(true); await service.refresh();
   assert.equal(service.getSnapshot().state, 'ready'); assert.deepEqual(clock.delays(), [300000]);
+});
+
+test('a dismissed score stops an active response reader even if the transport ignores abort', async t => {
+  let finish, cancelled = 0, released = 0;
+  const reader = {
+    read: () => new Promise(resolve => { finish = resolve; }),
+    cancel() { cancelled++; finish({ done: true }); return new Promise(() => {}); },
+    releaseLock() { released++; }
+  };
+  const f = fixture(t, () => ({ ok: true, body: { getReader: () => reader } }));
+  const controller = new AbortController();
+  const score = f.service.findScore('gs', 'live', controller.signal);
+  await settle();
+  assert.equal(typeof finish, 'function');
+  controller.abort();
+  await assert.rejects(score);
+  await settle();
+  assert.equal(cancelled, 1);
+  assert.equal(released, 1);
+  assert.equal(f.clock.jobs.size, 0);
+});
+
+test('a failed shared lookup cannot overwrite a new request or retain a timeout', async t => {
+  let fail;
+  const f = fixture(t, (_url, _options, i) => i === 1
+    ? new Promise((_, reject) => { fail = reject; })
+    : response({ events: [event()] }));
+  const a = new AbortController(), b = new AbortController();
+  const one = f.service.findScore('gs', 'live', a.signal);
+  const two = f.service.findScore('gs', 'latest', b.signal);
+  assert.equal(f.requests.length, 1);
+  fail(new Error('fixture'));
+  await Promise.all([assert.rejects(one), assert.rejects(two)]);
+  const next = f.service.findScore('gs', 'latest', new AbortController().signal);
+  a.abort(); b.abort();
+  assert.equal((await next).home.score, 72);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.clock.jobs.size, 0);
 });
 
 test('bounded response rejects oversized or malformed content and cancels streams', async () => {

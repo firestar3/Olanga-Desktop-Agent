@@ -4,11 +4,11 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
-const { createMediaController, normalizeMediaRequest } = require('../../desktop/media-controller');
+const { createMediaController, createMediaActions, normalizeMediaRequest } = require('../../desktop/media-controller');
 
-function fixture(options = {}) {
+function fixture(options = {}, create = createMediaController) {
   const workers = [];
-  const controller = createMediaController({ platform: 'win32', ...options, spawnProcess(executable, args, spawnOptions) {
+  const controller = create({ platform: 'win32', ...options, spawnProcess(executable, args, spawnOptions) {
     assert.equal(spawnOptions.shell, false);
     assert.equal(spawnOptions.windowsHide, true);
     assert.ok(args.includes('-File'));
@@ -22,6 +22,133 @@ function fixture(options = {}) {
   } });
   return { controller, workers };
 }
+
+test('opening Spotify is a window operation, keeps the media lock and never retries an uncertain launch', async () => {
+  for (const mode of ['window', 'unavailable', 'uncertain', 'error', 'cancel', 'closing', 'cancel-handoff']) {
+    let finish, signal;
+    const { controller, workers } = fixture({
+      tryOpenSpotify: input => {
+        signal = input;
+        if (mode === 'error') throw new Error('No response.');
+        return new Promise(resolve => { finish = resolve; });
+      }
+    }, createMediaActions);
+    try {
+      const result = controller.execute({ action: 'OPEN' });
+      if (mode === 'error') { await assert.rejects(result, /No response/); continue; }
+      assert.ok(signal);
+      assert.equal(workers.length, 0);
+      await assert.rejects(controller.execute({ action: 'VOLUME_SET', level: 75 }), /still running/);
+      await assert.rejects(controller.execute({ action: 'PLAY', spotifyOnly: true }), /still running/);
+      if (mode === 'cancel' || mode === 'closing' || mode === 'cancel-handoff') {
+        if (mode === 'closing') controller.dispose();
+        else controller.cancel();
+        assert.equal(signal.aborted, true);
+        finish(mode === 'cancel' ? { ok: true, verified: true } : null);
+        await assert.rejects(result, /cancelled/);
+        assert.equal(workers.length, 0);
+        continue;
+      }
+      if (mode === 'unavailable') {
+        finish(null);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(workers.length, 1);
+        assert.deepEqual(workers[0].requests.map(r => r.action), ['OPEN']);
+        workers[0].reply({ ok: true, verified: true, message: 'Spotify is open.' });
+        assert.equal((await result).verified, true);
+        continue;
+      }
+      const open = mode === 'window';
+      finish({ ok: open, verified: open, appId: 'spotify', dispatched: true, message: open ? 'Spotify is open.' : 'No confirmation.' });
+      const receipt = await result;
+      assert.equal(receipt.source, 'spotify');
+      assert.equal(receipt.ok, open);
+      assert.equal(receipt.verified, open);
+      assert.equal(workers.length, 0);
+    } finally { controller.dispose(); }
+  }
+});
+
+test('only a Spotify playback and one absolute level may share an in-flight request', async () => {
+  const { controller, workers } = fixture({}, createMediaActions);
+  const done = { ok: true, verified: true, message: 'Done.' };
+  const set = { action: 'VOLUME_SET', level: 75 };
+  try {
+    for (const action of [{ action: 'OPEN' }, { action: 'PLAY' }, { action: 'PAUSE' }]) {
+      const pending = controller.execute(action);
+      await assert.rejects(controller.execute({ action: 'LIKED' }), /still running/);
+      await assert.rejects(controller.execute(set), /still running/);
+      assert.equal(workers.length, 1);
+      workers[0].reply(done);
+      await pending;
+    }
+    for (const action of [{ action: 'PLAY', spotifyOnly: true }, { action: 'LIKED' }, { action: 'SONG', term: 'One' }]) {
+      const pending = controller.execute(action);
+      await assert.rejects(controller.execute({ action: 'VOLUME_UP' }), /still running/);
+      const volume = controller.execute(set);
+      assert.equal(workers.length, 2);
+      assert.equal(workers[1].requests.at(-1).level, 75);
+      await assert.rejects(controller.execute(set), /still running/);
+      workers[0].reply(done);
+      await pending;
+      await assert.rejects(controller.execute({ action: 'PAUSE' }), /still running/);
+      workers[1].reply(done);
+      await volume;
+    }
+    const next = controller.execute(set);
+    workers[0].reply(done);
+    await next;
+  } finally { controller.dispose(); }
+  assert.ok(workers.every(worker => worker.killed));
+  await assert.rejects(controller.execute(set), /closing/);
+});
+
+test('cancelling both helpers cannot reject or free a replacement request', async () => {
+  const { controller, workers } = fixture({}, createMediaActions);
+  const set = { action: 'VOLUME_SET', level: 40 };
+  const play = { action: 'PLAY', spotifyOnly: true };
+  const done = { ok: true, verified: true, message: 'Done.' };
+  const cancelled = [controller.execute(play), controller.execute(set)].map(p => assert.rejects(p, /cancelled/));
+  controller.cancel();
+  assert.ok(workers[0].killed && workers[1].killed);
+  const pending = controller.execute(play);
+  const volume = controller.execute(set);
+  workers[0].reply(done);
+  workers[1].emit('exit');
+  await Promise.all(cancelled);
+  await assert.rejects(controller.execute(set), /still running/);
+  workers[3].reply(done);
+  await volume;
+  workers[2].reply(done);
+  await pending;
+  controller.dispose();
+});
+
+test('warm playback and volume workers expire when idle but never during a request', async () => {
+  const { controller, workers } = fixture({ idleTimeoutMs: 15 }, createMediaActions);
+  const receipt = { ok: true, verified: true, message: 'Done.' };
+  const play = controller.execute({ action: 'PLAY', spotifyOnly: true });
+  const volume = controller.execute({ action: 'VOLUME_SET', level: 75 });
+  workers[1].reply(receipt);
+  await volume;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(workers[1].killed, true);
+  assert.equal(workers[0].killed, undefined);
+  workers[0].reply(receipt);
+  await play;
+  const pause = controller.execute({ action: 'PAUSE' });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(workers[0].killed, undefined);
+  workers[0].reply(receipt);
+  await pause;
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(workers[0].killed, true);
+  const next = controller.execute({ action: 'NEXT' });
+  workers[0].emit('close');
+  workers[2].reply(receipt);
+  assert.equal((await next).ok, true);
+  controller.dispose();
+});
 
 test('native results are awaited, and a warm helper serves the next request', async () => {
   const { controller, workers } = fixture();
@@ -106,6 +233,7 @@ test('launch acknowledgement cannot masquerade as verified completion', async ()
   assert.equal(result.ok, false);
   assert.equal(result.verified, false);
   assert.match(result.message, /did not verify/);
+  assert.equal(result.dispatched, true);
   controller.dispose();
 });
 
@@ -184,7 +312,7 @@ test('Windows media helper and its Core Audio interop compile without issuing an
   // A fresh hosted Windows runner may need over 15 seconds to start PowerShell
   // and compile Add-Type. Keep the compilation check bounded without treating
   // cold CI startup as a native-helper failure; runtime action deadlines stay unchanged.
-  const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.resolve(__dirname, '../../desktop/media-helper.ps1')], { input: '', encoding: 'utf8', timeout: 60000, windowsHide: true });
+  const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.resolve(__dirname, '../../desktop/media-helper.ps1'), '-CheckVolumeInterop'], { input: '', encoding: 'utf8', timeout: 60000, windowsHide: true });
   assert.equal(output.trim(), '');
 });
 
@@ -276,6 +404,7 @@ $functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation
 foreach ($definition in $functions) { Invoke-Expression $definition.Extent.Text }
 $script:verifyPlayback = (Get-Command Wait-Playback).ScriptBlock
 function Wait-Playback([bool]$SpotifyOnly, [string]$Expected, [string]$PreviousTitle = '', $Session = $null, [string]$PreviousArtist = '') {
+  $script:verified++
   & $script:verifyPlayback $SpotifyOnly $Expected $PreviousTitle $Session $PreviousArtist 1
 }
 function Start-Sleep { param($Milliseconds) }
@@ -283,28 +412,30 @@ function Await-Media($Operation, [Type]$ResultType) { return [bool]$Operation }
 function Get-MediaSession([bool]$SpotifyOnly) { $script:reads++; if ($script:reads -eq 1) { return $script:target }; return $script:other }
 function Get-MediaState($Session) { return @{ title = $Session.title; artist = $Session.artist; status = $Session.status } }
 $results = @()
-foreach ($scenario in @('pause-correct', 'pause-no-change', 'paused-next', 'same-title-next', 'empty-next', 'unchanged-next', 'normal-next', 'paused-prev')) {
-  $script:reads = 0
+foreach ($scenario in @('pause-correct', 'pause-no-change', 'pause-rejected', 'paused-next', 'same-title-next', 'empty-next', 'unchanged-next', 'normal-next', 'paused-prev')) {
+  $script:reads = 0; $script:verified = 0
   $script:target = [pscustomobject]@{ scenario = $scenario; title = 'One'; artist = 'First Artist'; status = 'Playing'; writes = 0 }
   if ($scenario -in @('paused-next', 'paused-prev')) { $script:target.status = 'Paused' }
   if ($scenario -eq 'empty-next') { $script:target.title = ''; $script:target.artist = '' }
   $script:other = [pscustomobject]@{ title = 'Other player song'; artist = 'Other Artist'; status = 'Paused' }
-  $script:target | Add-Member ScriptMethod TryPauseAsync { $this.writes++; if ($this.scenario -eq 'pause-correct') { $this.status = 'Paused' }; return $true }
+  $script:target | Add-Member ScriptMethod TryPauseAsync { $this.writes++; if ($this.scenario -eq 'pause-correct') { $this.status = 'Paused' }; return $this.scenario -ne 'pause-rejected' }
   $script:target | Add-Member ScriptMethod TrySkipNextAsync { $this.writes++; if ($this.scenario -eq 'same-title-next') { $this.artist = 'Second Artist' } elseif ($this.scenario -in @('normal-next', 'paused-next')) { $this.title = 'Two' }; return $true }
   $script:target | Add-Member ScriptMethod TrySkipPreviousAsync { $this.writes++; $this.title = 'Previous'; return $true }
   $action = if ($scenario.StartsWith('pause-')) { 'PAUSE' } elseif ($scenario -eq 'paused-prev') { 'PREV' } else { 'NEXT' }
   $receipt = Invoke-MediaRequest @{ action = $action; spotifyOnly = $false }
-  $results += @{ scenario = $scenario; reads = $script:reads; writes = $script:target.writes; receipt = $receipt }
+  $results += @{ scenario = $scenario; reads = $script:reads; verifications = $script:verified; writes = $script:target.writes; receipt = $receipt }
 }
 $results | ConvertTo-Json -Compress -Depth 6
 `;
   const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   const results = JSON.parse(output.trim());
-  assert.equal(results.length, 8);
+  assert.equal(results.length, 9);
   for (const result of results) {
     assert.equal(result.reads, 1, 'Verification cannot reacquire a different current player');
     assert.equal(result.writes, 1, 'Verification cannot resend the transport action');
-    if (['pause-no-change', 'empty-next', 'unchanged-next'].includes(result.scenario)) assert.equal(result.receipt.ok, false, result.scenario);
+    assert.equal(result.verifications, result.scenario === 'pause-rejected' ? 0 : 1, result.scenario);
+    assert.equal(result.receipt.dispatched === true, ['pause-no-change', 'empty-next', 'unchanged-next'].includes(result.scenario), result.scenario);
+    if (['pause-no-change', 'pause-rejected', 'empty-next', 'unchanged-next'].includes(result.scenario)) assert.equal(result.receipt.ok, false, result.scenario);
     else { assert.equal(result.receipt.ok, true, result.scenario); assert.equal(result.receipt.verified, true); }
     if (['paused-next', 'paused-prev'].includes(result.scenario)) {
       assert.match(result.receipt.message, /Selected .*Playback is paused/);
@@ -343,14 +474,24 @@ function Await-Media($Operation, [Type]$ResultType) { return [bool]$Operation }
 function Open-Spotify { $script:opens++; return @{ ok = $script:scenario -ne 'launch-failed'; verified = $script:scenario -ne 'launch-failed'; message = 'Fixture launch result.' } }
 function Get-MediaSession([bool]$SpotifyOnly) {
     $script:reads++; $script:requestedScopes.Add($SpotifyOnly)
-    if ($script:scenario -in @('existing-playing', 'existing-paused', 'playing-empty-title')) { return $script:session }
+    if ($script:scenario -in @('existing-playing', 'existing-paused', 'playing-empty-title', 'late-title', 'paused-during-title')) { return $script:session }
+    if ($script:scenario -eq 'session-during-ui' -and $script:rootReads -gt 1) { return $script:session }
     if ($script:scenario -eq 'cold-session' -and $script:opens -gt 0) { return $script:session }
-    if ($script:invokes -gt 0 -and $script:scenario -in @('cold-ui', 'ui-no-playback', 'ui-empty-title')) { return $script:session }
+    if ($script:invokes -gt 0 -and $script:scenario -in @('cold-ui', 'prepared-ui', 'ui-no-playback', 'ui-empty-title')) { return $script:session }
     # An unrelated player can be playing, but Spotify-scoped lookup is empty.
     if (-not $SpotifyOnly -and $script:scenario -eq 'other-player') { return [pscustomobject]@{ title = 'Unrelated'; artist = 'Other'; status = 'Playing' } }
     return $null
 }
-function Get-MediaState($Session) { if (-not $Session) { return @{ title = ''; artist = ''; status = 'Closed' } }; return @{ title = $Session.title; artist = $Session.artist; status = $Session.status } }
+function Get-MediaState($Session, [int]$TimeoutMs = 3500) {
+    if (-not $Session) { return @{ title = ''; artist = ''; status = 'Closed' } }
+    if ($script:scenario -in @('late-title','paused-during-title')) {
+        $script:stateReads++
+        if ($script:stateReads -gt 1 -and ($TimeoutMs -le 0 -or $TimeoutMs -gt 320)) { throw 'Unbounded metadata retry' }
+        if ($script:stateReads -eq 3) { $Session.title = 'Queued Song' }
+        if ($script:stateReads -eq 2 -and $script:scenario -eq 'paused-during-title') { $Session.status = 'Paused' }
+    }
+    return @{ title = $Session.title; artist = $Session.artist; status = $Session.status }
+}
 function Get-SpotifyRoot {
     $script:rootReads++
     $root = [pscustomobject]@{}
@@ -374,36 +515,120 @@ function Invoke-SpotifyControl($Control) {
     if ($script:scenario -eq 'ui-empty-title') { $script:session.title = '' }
 }
 $results = @()
-foreach ($scenario in @('existing-playing', 'existing-paused', 'cold-session', 'cold-ui', 'ui-no-playback', 'ui-empty-title', 'other-player', 'ambiguous-ui', 'changed-ui', 'hidden-ui', 'disabled-ui', 'named-result', 'no-ui', 'launch-failed', 'generic-no-session', 'playing-empty-title')) {
-    $script:scenario = $scenario; $script:reads = 0; $script:opens = 0; $script:invokes = 0; $script:rootReads = 0
+foreach ($scenario in @('existing-playing', 'existing-paused', 'cold-session', 'cold-ui', 'prepared-ui', 'ui-no-playback', 'ui-empty-title', 'other-player', 'ambiguous-ui', 'changed-ui', 'hidden-ui', 'disabled-ui', 'named-result', 'no-ui', 'launch-failed', 'generic-no-session', 'playing-empty-title', 'late-title', 'paused-during-title', 'session-during-ui')) {
+    $script:scenario = $scenario; $script:reads = 0; $script:opens = 0; $script:invokes = 0; $script:rootReads = 0; $script:stateReads = 0
     $script:fixtureNow = [DateTime]::Parse('2026-01-01T00:00:00Z').ToUniversalTime()
     $script:requestedScopes = [System.Collections.Generic.List[bool]]::new()
     $script:session = [pscustomobject]@{ title = 'Queued Song'; artist = 'Fixture Artist'; status = 'Paused'; writes = 0 }
-    if ($scenario -in @('existing-playing', 'playing-empty-title')) { $script:session.status = 'Playing' }
-    if ($scenario -eq 'playing-empty-title') { $script:session.title = '' }
+    if ($scenario -in @('existing-playing', 'playing-empty-title', 'late-title', 'paused-during-title', 'session-during-ui')) { $script:session.status = 'Playing' }
+    if ($scenario -in @('playing-empty-title', 'late-title', 'paused-during-title')) { $script:session.title = '' }
     $script:session | Add-Member ScriptMethod TryPlayAsync { $this.writes++; $this.status = 'Playing'; return $true }
-    $receipt = Invoke-MediaRequest @{ action = 'PLAY'; spotifyOnly = $scenario -ne 'generic-no-session' }
+    $receipt = Invoke-MediaRequest @{ action = 'PLAY'; spotifyOnly = $scenario -ne 'generic-no-session'; spotifyWindowVerified = $scenario -eq 'prepared-ui' }
     $results += @{ scenario = $scenario; opens = $script:opens; invokes = $script:invokes; transportWrites = $script:session.writes; scopes = $script:requestedScopes.ToArray(); receipt = $receipt }
 }
 $results | ConvertTo-Json -Compress -Depth 7
 `;
   const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   const results = JSON.parse(output.trim());
-  assert.equal(results.length, 16);
+  assert.equal(results.length, 20);
   for (const result of results) {
-    const success = ['existing-playing', 'existing-paused', 'cold-session', 'cold-ui'].includes(result.scenario);
+    const success = ['existing-playing', 'existing-paused', 'cold-session', 'cold-ui', 'prepared-ui', 'session-during-ui', 'late-title'].includes(result.scenario);
     assert.equal(result.receipt.ok, success, result.scenario + ': ' + JSON.stringify(result));
     if (success) {
       assert.equal(result.receipt.verified, true); assert.equal(result.receipt.status, 'Playing');
       assert.equal(result.receipt.source, 'spotify'); assert.equal(result.receipt.title, 'Queued Song');
     }
-    const uiAttempt = ['cold-ui', 'ui-no-playback', 'ui-empty-title'].includes(result.scenario);
+    const uiAttempt = ['cold-ui', 'prepared-ui', 'ui-no-playback', 'ui-empty-title'].includes(result.scenario);
     assert.equal(result.invokes, uiAttempt ? 1 : 0, result.scenario + ': only one eligible Play may be invoked');
     assert.equal(result.transportWrites, ['existing-paused', 'cold-session'].includes(result.scenario) ? 1 : 0, result.scenario + ': UI invocation is never replayed as a transport command');
-    assert.equal(result.opens, ['existing-playing', 'existing-paused', 'playing-empty-title', 'generic-no-session'].includes(result.scenario) ? 0 : 1, result.scenario);
+    assert.equal(result.opens, ['existing-playing', 'existing-paused', 'playing-empty-title', 'late-title', 'paused-during-title', 'generic-no-session', 'prepared-ui'].includes(result.scenario) ? 0 : 1, result.scenario);
+    if (result.scenario === 'paused-during-title') assert.match(result.receipt.message, /left it alone/i);
     assert.ok(result.scopes.length > 0);
     assert.ok(result.scopes.every(scope => scope === (result.scenario !== 'generic-no-session')), 'Another player cannot verify Spotify playback');
+    if (!success) assert.equal(result.receipt.dispatched === true, uiAttempt, result.scenario);
     if (['no-ui', 'ambiguous-ui', 'other-player', 'changed-ui'].includes(result.scenario)) assert.match(result.receipt.message, /Sign in or choose a song/);
+  }
+});
+
+test('song requests match Spotify metadata, reuse the exact session and never replay an uncertain click', { skip: process.platform !== 'win32' }, () => {
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const helper = path.resolve(__dirname, '../../desktop/media-helper.ps1').replace(/'/g, "''");
+  // Only the matching and orchestration functions are imported. The clock,
+  // player, search URI and UI are isolated, in-memory substitutes.
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('${helper}', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Media helper did not parse' }
+$names = @('Get-TrackName','Test-SpotifySong','New-SongReceipt','Wait-Playback','Play-SpotifyCollection')
+$functions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $true)
+foreach ($definition in $functions) {
+    $source = $definition.Extent.Text.Replace('[DateTime]::UtcNow', '$script:now').Replace('Start-Process', 'Open-FixtureSearch')
+    Invoke-Expression $source
+}
+function Open-FixtureSearch([string]$FilePath) {
+    if (-not $FilePath.StartsWith('spotify:search:')) { throw 'Unexpected search' }
+    $script:opens++
+}
+function Start-Sleep($Milliseconds) { $script:now = $script:now.AddMilliseconds($Milliseconds) }
+function Get-SpotifyRoot { return 'fixture' }
+function Get-MediaSession($SpotifyOnly) {
+    if (-not $SpotifyOnly) { throw 'Queried the wrong player' }
+    if ($script:scenario -eq 'lost-session' -and $script:clicks) { return $null }
+    return $script:player
+}
+function Get-MediaState($Session) {
+    if (-not $Session) { return @{ title=''; artist=''; status='Closed' } }
+    if ($script:scenario -eq 'lag' -and $script:clicks -and ++$script:polls -ge 3) { $Session.title = 'One' }
+    return $Session
+}
+function Await-Media($Operation,$Type) { return $Operation }
+function Get-SpotifyButtons($Root) {
+    $prefix = if ($script:scenario -eq 'stale-pause') { 'Pause' } else { 'Play' }
+    $button = @{ Current = @{ Name = "$prefix One by U2" } }
+    if ($script:scenario -eq 'ambiguous') { return @($button,$button) }
+    return $button
+}
+function Invoke-SpotifyControl($Control) {
+    $script:clicks++
+    if ($script:scenario -notin @('lag','wrong-song')) { $script:player.title = 'One' }
+    if ($script:scenario -eq 'wrong-artist') { $script:player.artist = 'Other' }
+    if ($script:scenario -eq 'no-artist') { $script:player.artist = '' }
+    if ($script:scenario -eq 'not-playing') { $script:player.status = 'Paused' }
+}
+if (Test-SpotifySong @{title='One More';artist='U2'} 'One') { throw 'Prefix match' }
+if (-not (Test-SpotifySong @{title='Stand By Me';artist='Ben E. King'} 'Stand by Me by Ben E. King')) { throw 'Title containing by' }
+if (-not (Test-SpotifySong @{title='Halo';artist='Beyoncé'} 'HALO by Beyonce')) { throw 'Accents' }
+$results=@()
+foreach ($case in @('playing','paused','paused-wrong','paused-rejected','search','lag','wrong-artist','no-artist','wrong-song','stale-pause','ambiguous','not-playing','lost-session')) {
+    $script:scenario=$case; $script:now=[DateTime]::UtcNow
+    $script:clicks=0; $script:opens=0; $script:polls=0
+    $script:player=[pscustomobject]@{title='One More';artist='U2';status='Playing';writes=0}
+    if ($case -in @('playing','paused','paused-wrong','paused-rejected')) { $script:player.title='One' }
+    if ($case -like 'paused*') { $script:player.status='Paused' }
+    $script:player | Add-Member ScriptMethod TryPlayAsync {
+        $this.writes++; $this.status='Playing'
+        if ($script:scenario -eq 'paused-wrong') { $this.artist='Other' }
+        if ($script:scenario -eq 'paused-rejected') { return $false }
+        return $true
+    }
+    $receipt = Play-SpotifyCollection @{action='SONG';term='One by U2'}
+    $results += @{id=$case; receipt=$receipt; opens=$script:opens; clicks=$script:clicks; writes=$script:player.writes}
+}
+$results | ConvertTo-Json -Compress -Depth 5
+`;
+  const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+  const results = JSON.parse(output.trim());
+  assert.equal(results.length, 13);
+  for (const { id, receipt, opens, clicks, writes } of results) {
+    const success = ['playing', 'paused', 'search', 'lag'].includes(id);
+    assert.equal(receipt.ok, success, id);
+    assert.equal(!!receipt.verified, success, id);
+    assert.equal(opens, ['playing', 'paused', 'paused-wrong', 'paused-rejected'].includes(id) ? 0 : 1, id);
+    assert.equal(writes, id.startsWith('paused') ? 1 : 0, id);
+    assert.equal(clicks, opens && !['stale-pause', 'ambiguous'].includes(id) ? 1 : 0, id);
+    if (!success) assert.equal(receipt.dispatched === true, !!clicks || id === 'paused-wrong', id);
+    if (success) assert.equal(receipt.message, 'Playing One by U2.', id);
   }
 });
 
@@ -424,7 +649,7 @@ function Open-Spotify { throw 'Status must not launch Spotify' }
 function Invoke-SpotifyControl { throw 'Status must not invoke Play' }
 $results = @()
 foreach ($scope in @($true, $false)) {
-  foreach ($state in @('Playing', 'Paused', 'Closed')) {
+  foreach ($state in @('Playing', 'Paused', 'Stopped', 'Changing', 'Opened', 'Closed')) {
     $script:reads = 0; $script:scopes = [System.Collections.Generic.List[bool]]::new()
     $script:session = $null
     if ($state -ne 'Closed') {
@@ -440,7 +665,7 @@ $results | ConvertTo-Json -Compress -Depth 6
 `;
   const output = execFileSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000, windowsHide: true });
   const results = JSON.parse(output.trim());
-  assert.equal(results.length, 6);
+  assert.equal(results.length, 12);
   for (const result of results) {
     assert.equal(result.receipt.ok, result.state !== 'Closed'); assert.equal(result.receipt.verified, true);
     assert.equal(result.receipt.status, result.state);
@@ -453,6 +678,7 @@ $results | ConvertTo-Json -Compress -Depth 6
     }
     assert.equal(result.receipt.title, 'Fixture Song'); assert.equal(result.receipt.artist, 'Fixture Artist');
     if (result.state === 'Playing') assert.equal(result.receipt.message, 'Playing Fixture Song by Fixture Artist.');
-    else assert.equal(result.receipt.message, 'Fixture Song by Fixture Artist is paused.');
+    else if (result.state === 'Paused') assert.equal(result.receipt.message, 'Fixture Song by Fixture Artist is paused.');
+    else assert.doesNotMatch(result.receipt.message, /paused|playing/i);
   }
 });

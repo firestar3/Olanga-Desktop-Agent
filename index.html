@@ -169,13 +169,16 @@
       <h1 class="assistant-name">Olanga</h1>
 
       <!-- Transcript area -->
-      <div class="transcript-area" id="transcriptArea">
+      <div class="transcript-area" id="transcriptArea" role="region" aria-label="Current request and reply">
         <div class="transcript-user hidden" id="transcriptUser">
           <span class="transcript-label">You</span>
           <p class="transcript-text" id="userText"></p>
         </div>
         <div class="transcript-ai hidden" id="transcriptAi">
-          <span class="transcript-label">Olanga</span>
+          <div class="reply-heading">
+            <span class="transcript-label">Olanga</span>
+            <button type="button" id="replyDetails" aria-expanded="false" aria-controls="replySteps" hidden>Details</button>
+          </div>
           <p class="transcript-text" id="aiText"></p>
         </div>
       </div>
@@ -188,6 +191,7 @@
       <!-- Text Command Input -->
       <div class="text-command-wrapper" id="textCommandWrapper">
         <input type="text" id="textCommandInput" aria-label="Command" placeholder="Type a command..." autocomplete="off">
+        <button id="manualTalkBtn" type="button" hidden title="Start voice input">Talk</button>
         <button id="textCommandBtn" title="Send Command">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="22" y1="2" x2="11" y2="13"></line>
@@ -233,25 +237,27 @@
       <div class="timers-card-wrapper" id="timersWidget">
         <div class="timers-header">
           <span class="timers-title">Timers</span>
-          <button class="timers-clear-btn" id="timersClearBtn" title="Clear All Timers">Clear All</button>
+          <button type="button" class="timers-clear-btn" id="timersClearBtn" title="Clear countdown timers and keep alarms and reminders" disabled>Clear timers</button>
         </div>
         <div class="timers-list" id="timersList"></div>
         <div class="timers-input-wrapper">
-          <input type="text" id="timerInput" aria-label="Timer duration" placeholder="Set timer (e.g. 3m, 10s)..." />
-          <button id="addTimerBtn" title="Add Timer">+</button>
+          <input type="text" id="timerInput" aria-label="Timer duration" aria-describedby="timerInputStatus" placeholder="Duration, e.g. 5m or 30s" />
+          <button id="addTimerBtn" aria-label="Start timer" title="Start timer">+</button>
         </div>
+        <p id="timerInputStatus" class="widget-notice" role="status" hidden></p>
+        <p id="timersSaveStatus" class="widget-notice" role="status" hidden>Couldn’t save timer changes. Check your timers before closing Olanga.</p>
       </div>
 
       <!-- Tasks container (bottom-right) -->
       <div class="tasks-container" id="tasksContainer">
         <div class="tasks-header">
           <span class="tasks-title">Tasks</span>
-          <button class="tasks-clear-btn" id="tasksClearBtn" title="Clear All Tasks">Clear All</button>
+          <button type="button" class="tasks-clear-btn" id="tasksClearBtn" title="Clear all tasks" disabled>Clear tasks</button>
         </div>
         <div class="tasks-list" id="tasksList"></div>
         <div class="tasks-input-wrapper">
           <input type="text" id="taskInput" aria-label="New task" placeholder="Add a task..." />
-          <button id="addTaskBtn" title="Add Task">+</button>
+          <button id="addTaskBtn" aria-label="Add task" title="Add task">+</button>
         </div>
       </div>
       <aside id="companionRail" aria-label="Live scores and music" hidden></aside>
@@ -480,6 +486,8 @@
 
           <section class="settings-section" aria-labelledby="startupSettingsHeading">
             <h3 id="startupSettingsHeading">Shortcuts &amp; startup</h3>
+            <div class="rotation-toggle-row"><label class="toggle-switch"><input type="checkbox" id="manualTalkToggle" aria-labelledby="manualTalkLabel" aria-describedby="manualTalkHint"><span class="slider" aria-hidden="true"></span></label><label for="manualTalkToggle" id="manualTalkLabel">Push-to-talk only</label></div>
+            <p class="settings-hint settings-hint-after" id="manualTalkHint">Use Talk on Home or a shortcut. Olanga closes the microphone between requests. Live conversation and the microphone check open it while you use them.</p>
             <div class="voice-settings-row">
               <label for="pushToTalkSelect">Push-to-talk shortcut</label>
               <select id="pushToTalkSelect" aria-describedby="pushToTalkHint pushToTalkStatus"><option value="off">Off</option></select>
@@ -487,13 +495,15 @@
             </div>
             <p id="pushToTalkStatus" class="settings-hint" role="status" aria-live="polite"></p>
             <div class="rotation-toggle-row"><label class="toggle-switch"><input type="checkbox" id="openAtLoginToggle" aria-labelledby="openAtLoginLabel" aria-describedby="openAtLoginHint"><span class="slider" aria-hidden="true"></span></label><label for="openAtLoginToggle" id="openAtLoginLabel">Launch at login</label></div>
-            <p class="settings-hint settings-hint-after" id="openAtLoginHint">Olanga starts in the system tray with its wake word ready.</p>
+            <p class="settings-hint settings-hint-after" id="openAtLoginHint">Olanga starts in the system tray using your voice settings.</p>
           </section>
 
           <section class="settings-section" aria-labelledby="statusLightSettingsHeading">
             <h3 id="statusLightSettingsHeading">Corner status light</h3>
             <p class="settings-hint">Hover over the floating light to expand it, then click for shortcuts. Choose All Lights to keep it visible while idle.</p>
             <div class="status-light-controls"><button type="button" class="status-light-mode-btn" id="statusLightModeBtn" aria-live="polite" aria-label="Corner light visibility">No Constant Light</button><button type="button" class="status-light-mode-btn" id="statusLightSizeBtn" aria-live="polite" aria-label="Corner light size">Small</button></div>
+            <div class="rotation-toggle-row"><label class="toggle-switch"><input type="checkbox" id="quietRepliesToggle" aria-labelledby="quietRepliesLabel" aria-describedby="quietRepliesHint" checked><span class="slider" aria-hidden="true"></span></label><label for="quietRepliesToggle" id="quietRepliesLabel">Show replies when speech is muted</label></div>
+            <p id="quietRepliesHint" class="settings-hint settings-hint-after">Outside Olanga, read and answer in the corner of your screen. Turn this off before sharing your screen if replies may be private.</p>
             <details class="quick-actions-settings"><summary>Customize your five shortcuts</summary><p class="settings-hint">Give each shortcut a name and a request. Try “Desktop task: rewrite the selected paragraph” or “Set a timer for 25 minutes”. Screen edits still require both confirmations.</p><div id="quickActionsEditor" class="quick-actions-editor"></div><button type="button" class="status-light-mode-btn" id="resetQuickActionsBtn">Restore default shortcuts</button><span id="quickActionsSaveStatus" class="settings-hint" role="status"></span></details>
           </section>
 
@@ -517,8 +527,11 @@
 
           <section class="settings-section" aria-labelledby="wakeSettingsHeading">
             <h3 id="wakeSettingsHeading">Wake words</h3>
-            <p class="settings-hint">The built-in phrases stay available. Add your own phrase, then say it five times to teach Olanga its spoken variations.</p>
-            <div class="wake-preset-list" id="wakePresetList"></div><div class="wake-custom-list" id="wakeCustomList"></div><button type="button" class="wake-add-btn" id="addWakeWordBtn">Add custom wake word</button>
+            <p id="manualWakeNote" class="settings-hint hidden">Your wake words are saved. Turn off push-to-talk only to use them again.</p>
+            <div id="wakeWordSettings">
+              <p class="settings-hint">The built-in phrases stay available. Add your own phrase, then say it five times to teach Olanga its spoken variations.</p>
+              <div class="wake-preset-list" id="wakePresetList"></div><div class="wake-custom-list" id="wakeCustomList"></div><button type="button" class="wake-add-btn" id="addWakeWordBtn">Add custom wake word</button>
+            </div>
           </section>
 
           <section class="settings-section" aria-labelledby="optionalSettingsHeading">
@@ -557,7 +570,11 @@
           <section class="settings-section" aria-labelledby="speechSettingsHeading">
             <h3 id="speechSettingsHeading">Speech &amp; voice engines</h3>
             <div class="voice-settings-grid">
-              <div class="voice-settings-row full-width"><label for="speechInputSelect">Speech recognition</label><select id="speechInputSelect" aria-describedby="speechInputHint"><option value="cloud">Gemini (cloud)</option><option value="offline">On-device commands (English, review first)</option><option value="offline-general">On-device dictation (English, experimental)</option></select><p class="settings-hint" id="speechInputHint">On-device recognition keeps audio on this device and asks you to review the transcript before sending. It can be slower and less accurate. Questions and screen tasks still use Gemini.</p></div>
+              <div class="voice-settings-row full-width"><label for="speechInputSelect">Speech recognition</label><select id="speechInputSelect" aria-describedby="speechInputHint"><option value="cloud">Gemini (cloud)</option><option value="offline">On-device commands (English)</option><option value="offline-general">On-device dictation (English, experimental)</option></select><p class="settings-hint" id="speechInputHint">On-device recognition keeps audio on this device and shows a transcript for review by default. Questions and screen tasks still use Gemini.</p></div>
+              <div id="quickSpeechSetting" hidden>
+                <div class="rotation-toggle-row"><label class="toggle-switch"><input type="checkbox" id="quickSpeechToggle" aria-labelledby="quickSpeechLabel" aria-describedby="quickSpeechHint"><span class="slider" aria-hidden="true"></span></label><label id="quickSpeechLabel" for="quickSpeechToggle">Skip review for simple push-to-talk commands</label></div>
+                <p class="settings-hint" id="quickSpeechHint">Open an app, control playback, start a timer or check the time without an extra click. Speech can be misheard. Quiet recordings, wake-word requests and volume changes still ask for review.</p>
+              </div>
               <div class="voice-settings-row full-width"><label for="ttsEngineSelect">Voice engine</label><select id="ttsEngineSelect" aria-describedby="ttsEngineHint"><option value="windows">Windows (built-in)</option><option value="magpie">NVIDIA Magpie</option></select><p class="settings-hint" id="ttsEngineHint">Windows uses your built-in system voice. Magpie sends reply text to NVIDIA to create speech.</p></div>
             </div>
             <div id="magpieVoiceSettings" class="voice-settings-grid"><div class="voice-settings-row full-width"><label for="nvidiaVoiceSelect">Magpie voice</label><select id="nvidiaVoiceSelect"><option value="Magpie-Multilingual.EN-US.Sofia">Sofia</option><option value="Magpie-Multilingual.EN-US.Aria">Aria</option><option value="Magpie-Multilingual.EN-US.Mia">Mia</option><option value="Magpie-Multilingual.EN-US.Jason">Jason</option><option value="Magpie-Multilingual.EN-US.Leo">Leo</option><option value="Magpie-Multilingual.EN-US.Ray">Ray</option><option value="Magpie-Multilingual.EN-US.Louise">Louise</option><option value="Magpie-Multilingual.EN-US.Diego">Diego</option><option value="Magpie-Multilingual.EN-US.Isabela">Isabela</option><option value="Magpie-Multilingual.EN-US.Pascal">Pascal</option></select></div></div>
@@ -586,7 +603,7 @@
             <p class="privacy-lead">Local when it can be. Connected when you ask.</p>
             <p class="settings-hint">Olanga has no automatic analytics uploads. Connected features send the information needed to the service you use. Your provider's own terms apply.</p>
             <dl class="privacy-facts">
-              <div><dt>Listening &amp; speech</dt><dd>Wake-word recognition runs on this computer. With cloud recognition, your activated request audio goes to Google Gemini. On-device recognition keeps that audio local and asks you to review the text; submitted questions may still use Gemini. Gemini Live streams audio only during a session you start.</dd></div>
+              <div><dt>Listening &amp; speech</dt><dd>Wake words run locally. Push-to-talk only closes the microphone between requests. Cloud recognition sends your request audio to Google Gemini. On-device recognition keeps that audio here and asks for review by default. You can skip review for some simple push-to-talk commands. Submitted questions may still use Gemini. Gemini Live streams audio only during a session you start.</dd></div>
               <div><dt>Answers &amp; context</dt><dd>Gemini requests can include recent conversation, your checklist, saved location and enabled memories. Cloud screen assistance sends captures you approve. Magpie sends reply text to NVIDIA when you choose that voice.</dd></div>
               <div><dt>Saved on this device</dt><dd>API keys use Windows-backed encryption. Notes, memories, tasks and other saved content are local but are not all encrypted by Olanga. Activity retention and performance measurements are optional.</dd></div>
               <div><dt>Your controls</dt><dd>Learning of clear everyday facts is on by default and runs locally. Say pause learning or forget what you just learned, or review and delete memories in Workspace. Choose whether to retain activity and diagnostics. Clear individual saved items where you manage them. Removing local data does not remove copies already held by a provider.</dd></div>
@@ -633,6 +650,9 @@
   <script src="./shared/timer-overlay.js"></script>
   <script src="./shared/quick-actions.js"></script>
   <script src="./shared/gemini-request.js"></script>
+  <script src="./shared/nba.js"></script>
+  <script src="./shared/browser-actions.js"></script>
+  <script src="./shared/task-dates.js"></script>
   <script src="./shared/fast-intents.js"></script>
   <script src="./shared/memory-learning.js"></script>
   <script src="./shared/productivity.js"></script>
@@ -650,6 +670,7 @@
   <script src="./shared/turn-lifecycle.js"></script>
   <script src="./shared/turn-corrections.js"></script>
   <script src="./shared/voice-endpoint.js"></script>
+  <script src="./shared/dictation.js"></script>
   <script src="./shared/schedules.js"></script>
   <script src="./shared/personal-backup.js"></script>
   <script src="./js/core.js"></script>
@@ -678,5 +699,6 @@
   <script src="./js/backup-center.js"></script>
   <script src="./js/phone-controller.js"></script>
   <script src="./js/companion-cards.js"></script>
+  <script src="./js/quiet-replies.js"></script>
 </body>
 </html>

@@ -186,7 +186,7 @@
     try { const result = checked(await api.conversationLocalSpeech({ url: speechUrl.value, model: speechModel.value, voice: speechVoice.value, text: localReplyText, requestId: id }));
       if (speechRequestId !== id) return;
       if (isTtsMuted || currentState !== State.IDLE || window.OlangaLiveConversation?.isActive?.()) { stopLocalSpeech(); return; }
-      const binary = atob(result.audioBase64), bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+      const bytes = decodeBase64ToUint8Array(result.audioBase64);
       localAudioUrl = URL.createObjectURL(new Blob([bytes], { type: result.mimeType })); const audio = localAudio = new Audio(localAudioUrl);
       // Keep this speaker output out of wake recognition, including while
       // play() is pending. A fresh recognizer also drops earlier queued text.
@@ -226,10 +226,74 @@
   const cancelTask = button('Cancel remaining steps', () => { cancelAssistantRequest(); setState(State.IDLE); });
   const repeatResult = button('Repeat spoken result', async () => { try { await window.OlangaTurns?.repeatResult?.(); } catch (error) { taskNotice.textContent = error.message || 'The result could not be spoken.'; } });
   const reviewUnfinished = button('Review unfinished steps', async () => { try { await window.OlangaTurns?.reviewUnfinished?.(); } catch (error) { taskNotice.textContent = error.message || 'The unfinished steps could not be reviewed.'; } });
-  taskCard.append(taskTitle, taskSteps, taskResult, taskSpeech, taskNotice); actions(taskCard, cancelTask, repeatResult, reviewUnfinished); document.getElementById('transcriptArea')?.append(taskCard);
+  taskCard.append(taskTitle, taskSteps, taskResult, taskSpeech, taskNotice);
+  actions(taskCard, cancelTask, repeatResult, reviewUnfinished);
+  const transcript = document.getElementById('transcriptArea');
+  const question = document.getElementById('transcriptUser');
+  const answer = document.getElementById('transcriptAi');
+  const answerText = document.getElementById('aiText');
+  taskCard.id = 'replySteps';
+  transcript?.append(taskCard);
+  const details = document.getElementById('replyDetails');
+  let replyPosition = 0;
+  function setDetails(open) {
+    transcript.classList.toggle('viewing-details', open);
+    details.setAttribute('aria-expanded', String(open));
+    details.textContent = open ? 'Back to reply' : 'Details';
+  }
+  details.addEventListener('click', () => {
+    const open = details.getAttribute('aria-expanded') !== 'true';
+    if (open) replyPosition = transcript.scrollTop;
+    following = false;
+    setDetails(open);
+    transcript.scrollTop = open ? 0 : replyPosition;
+  });
+  transcript.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || details.getAttribute('aria-expanded') !== 'true') return;
+    event.preventDefault();
+    event.stopPropagation();
+    details.click();
+    details.focus({ preventScroll: true });
+  });
+
+  // Keep the beginning of this reply visible without moving the Home
+  // page, the command input or a user who has scrolled to the details.
+  let displayedTurn = null, following = false;
+  function positionReply() {
+    if (!following || !transcript?.clientHeight || !answer?.offsetHeight) return;
+    const viewport = transcript.getBoundingClientRect();
+    const box = answer.getBoundingClientRect();
+    const start = transcript.scrollTop + box.top - viewport.top;
+    const target = start + box.height <= transcript.clientHeight + 1 ? 0 : Math.max(0, start);
+    // Reserve just the remaining space below a short answer when the
+    // request won't fit. Otherwise scrollTop clamps halfway through a line.
+    const space = target ? Math.ceil(Math.max(0, transcript.clientHeight - box.height)) : 0;
+    answer.style.setProperty('--answer-space', space + 'px');
+    if (Math.abs(transcript.scrollTop - target) > 1) transcript.scrollTop = target;
+  }
+  if (transcript && answer && question && typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(positionReply);
+    for (const element of [transcript, question, answer]) observer.observe(element);
+    const keepPosition = () => { following = false; };
+    for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'focusin']) {
+      transcript.addEventListener(type, keepPosition, { passive: true });
+    }
+  }
   const stepLabels = { completed: 'Completed', pending: 'Waiting', working: 'In progress', failed: 'Failed', skipped: 'Did not run', cancelled: 'Cancelled', uncertain: 'Check what happened', unverified: 'Result not verified' };
   window.OlangaTurns?.subscribe(snapshot => {
-    taskCard.hidden = !snapshot; document.body.classList.toggle('has-request-result', !!snapshot?.steps?.length || !!snapshot?.resultText); if (!snapshot) return; taskNotice.textContent = '';
+    taskCard.hidden = !snapshot;
+    const hasResult = !!(snapshot?.steps?.length || snapshot?.resultText || snapshot?.missedSpeech);
+    document.body.classList.toggle('has-request-result', hasResult);
+    if (!snapshot || displayedTurn !== snapshot.id) {
+      displayedTurn = snapshot?.id ?? null;
+      following = !!snapshot;
+      setDetails(false);
+      details.hidden = true;
+      transcript.classList.remove('has-details');
+      if (snapshot) window.requestAnimationFrame(positionReply);
+    }
+    if (!snapshot) return;
+    taskNotice.textContent = '';
     const steps = snapshot.steps || [], finished = !!snapshot.outcome, completed = steps.length && steps.every(step => step.state === 'completed');
     taskTitle.textContent = completed ? 'Actions completed' : finished ? steps.some(step => step.state === 'failed') ? 'Some steps need attention' : steps.length ? 'Action results' : 'Reply ready' : snapshot.phase === 'speaking' ? 'Result ready · preparing speech' : ({ recognizing: 'Listening to your request', planning: 'Preparing your request', working: 'Working on your request', 'awaiting-review': 'Waiting for your review' }[snapshot.phase] || 'Request progress');
     taskSteps.replaceChildren();
@@ -237,9 +301,21 @@
       const label = typeof OlangaProductivity !== 'undefined' && step.command ? OlangaProductivity.formatCommand(step.command) : String(step.operation || 'Action').toLocaleLowerCase().replace(/_/g, ' ');
       const row = node('li'); row.append(node('span', label), node('span', ` — ${stepLabels[step.state] || 'Waiting'}`)); taskSteps.append(row);
     }
-    taskSteps.hidden = !steps.length; taskResult.textContent = String(snapshot.resultText || '').slice(0, 2000); taskResult.hidden = !taskResult.textContent;
+    taskSteps.hidden = !steps.length;
+    const alreadyShown = !answer?.classList.contains('hidden') && snapshot.resultText === answerText?.textContent;
+    taskResult.textContent = alreadyShown ? '' : String(snapshot.resultText || '').slice(0, 2000);
+    taskResult.hidden = !taskResult.textContent;
+    if (snapshot.outcome === 'cancelled' && !steps.length) taskCard.hidden = true;
     taskSpeech.textContent = snapshot.speechStatus === 'failed' ? 'The spoken reply could not play. The action results remain available above.' : snapshot.speechStatus === 'cancelled' ? 'Speech stopped. Completed actions stay completed.' : '';
     taskSpeech.hidden = !taskSpeech.textContent; cancelTask.hidden = finished;
     repeatResult.hidden = !snapshot.canRepeatResult; reviewUnfinished.hidden = !snapshot.canReviewUnfinished || !finished || !steps.some(step => ['failed', 'skipped'].includes(step.state));
+    // Keep live progress and errors inline. Once a normal answer is visible,
+    // the same transcript pane can switch to the receipt without repeating it.
+    const available = finished && !!snapshot.resultText && alreadyShown && !taskCard.hidden &&
+      taskSpeech.hidden && reviewUnfinished.hidden && (steps.length > 0 || !repeatResult.hidden);
+    if (available && details.hidden) window.requestAnimationFrame(positionReply);
+    if (!available && !details.hidden) setDetails(false);
+    details.hidden = !available;
+    transcript.classList.toggle('has-details', available);
   });
 })();

@@ -12,6 +12,25 @@ const healthy = {
 };
 const byId = checks => Object.fromEntries(checks.map(check => [check.id, check]));
 
+test('push-to-talk only reports an intentionally closed microphone without hiding failed checks or mute', () => {
+  const now = 2000000;
+  const manual = { ...healthy, now, speechInput: 'offline', quickSpeech: true, wakeWord: { ready: false },
+    microphone: { inputs: 1, active: false, talkOnDemand: true }, pushToTalk: { value: 'off' } };
+  const checks = byId(evaluate(manual));
+  assert.equal(checks.microphone.status, 'info');
+  assert.equal(checks.microphone.verified, false);
+  assert.equal(checks['wake-word'].status, 'info');
+  assert.match(checks.shortcut.detail, /Talk on Home/);
+  assert.match(checks.speech.detail, /Volume changes/);
+  assert.doesNotMatch(byId(evaluate({ ...manual, speechInput: 'offline-general' })).speech.detail, /Simple push/);
+  const phrase = verified => ({ phrase: { verified, checkedAt: now - 1000 } });
+  assert.equal(byId(evaluate({ ...manual, audioChecks: phrase(true) })).microphone.status, 'ok');
+  assert.equal(byId(evaluate({ ...manual, audioChecks: phrase(false) })).microphone.status, 'warn');
+  for (const [patch, expected] of [[{ inputs: 0 }, 'fail'], [{ muted: true }, 'warn']]) {
+    assert.equal(byId(evaluate({ ...manual, microphone: { ...manual.microphone, ...patch } })).microphone.status, expected);
+  }
+});
+
 test('a healthy setup reports every check without problems', () => {
   const checks = evaluate(healthy);
   assert.deepEqual(checks.map(check => check.id), ['microphone', 'wake-word', 'speech', 'gemini', 'voice', 'network', 'storage', 'workspace-storage', 'notes-storage', 'shortcut', 'version']);

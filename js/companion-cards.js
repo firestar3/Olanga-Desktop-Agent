@@ -11,14 +11,29 @@
   'use strict';
   const clean = (value, limit = 160) => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, limit) : '';
   function normalizeMedia(value) {
+    const spotify = value?.source === 'spotify';
+    if (value?.source && !spotify) value = null;
     if (value?.status === 'Closed' || value?.reason === 'no-session' || value?.reason === 'inactive') {
-      return { available: false, title: 'Nothing playing on Spotify', artist: 'Start a track in Spotify to use these controls.', status: 'Closed' };
+      const startable = spotify && value.ok === false && value.verified === true &&
+        value.status === 'Closed' && value.reason === 'no-session';
+      return { available: false, startable, title: 'Nothing playing on Spotify',
+        artist: startable ? 'Select Play to start Spotify.' : 'Start a track in Spotify.', status: 'Closed' };
     }
     const knownStatus = ['Playing', 'Paused', 'Stopped', 'Opened', 'Changing'].includes(value?.status);
     if (value?.ok === true && value.verified === true && (clean(value.title) || knownStatus)) {
       return { available: true, title: clean(value.title) || 'Current track', artist: clean(value.artist), status: knownStatus ? value.status : 'Unknown' };
     }
-    return { available: false, title: 'Spotify unavailable', artist: 'Olanga will check again shortly.', status: 'Unavailable' };
+    return { available: false, title: 'Spotify unavailable', artist: 'Checking again shortly.', status: 'Unavailable' };
+  }
+  // Use the state promised by the button. A blind toggle could resume a
+  // song the user just paused in Spotify between two status checks.
+  function playbackAction(media, control) {
+    if (control === 'Toggle' && media?.startable) return 'PLAY';
+    if (!media?.available || !['Playing', 'Paused', 'Stopped', 'Opened'].includes(media.status)) return null;
+    if (control === 'Toggle') return media.status === 'Playing' ? 'PAUSE' : 'PLAY';
+    if (control === 'Previous') return 'PREV';
+    if (control === 'Next') return 'NEXT';
+    return null;
   }
   function sportsVisible(snapshot) {
     return snapshot?.enabled === true && (snapshot.liveOnly === false || snapshot.game?.state === 'live');
@@ -83,25 +98,31 @@
       </section>
       <section class="companion-card companion-music" id="companionMusicCard" aria-label="Spotify controls">
         <header class="companion-heading"><span>Spotify</span><span id="companionMusicStatus"></span></header>
-        <p id="companionTrackTitle" class="companion-track-title">Nothing playing on Spotify</p><p id="companionTrackArtist" class="companion-track-artist">Start a track in Spotify to use these controls.</p>
+        <p id="companionTrackTitle" class="companion-track-title"></p><p id="companionTrackArtist" class="companion-track-artist"></p>
         <div class="companion-playback"><button id="companionMediaPrevious" type="button" aria-label="Previous track" title="Previous track" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M18 5 8 12l10 7Z"/></svg></button><button id="companionMediaToggle" type="button" aria-label="Play" title="Play" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path id="companionPlayGlyph" d="m8 5 11 7-11 7Z"/></svg></button><button id="companionMediaNext" type="button" aria-label="Next track" title="Next track" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M6 5l10 7-10 7Z"/></svg></button></div>
         <p class="companion-meta companion-message" id="companionMusicMessage" role="status" hidden></p>
       </section></div>`;
     const node = id => document.getElementById(id);
     const text = (id, value) => { const target = node(id); if (target.textContent !== value) target.textContent = value; };
     let sports = null, sportsRevision = 0, active = false, disposed = false, actionBusy = false;
-    let media = normalizeMedia({ status: 'Closed' });
-    const buttons = ['Previous', 'Toggle', 'Next'].map(name => node('companionMedia' + name));
+    const checking = { title: 'Checking Spotify…', artist: 'Looking for a track.' };
+    let media = checking;
+    const controls = ['Previous', 'Toggle', 'Next'];
+    const buttons = controls.map(name => node('companionMedia' + name));
+    function requestedAction(control) {
+      if (disposed || !active || actionBusy || typeof api.mediaControl !== 'function') return null;
+      return playbackAction(media, control);
+    }
     function renderMusic() {
       text('companionTrackTitle', media.title);
       text('companionTrackArtist', media.artist || 'Artist not reported');
       node('companionTrackTitle').title = media.title;
       node('companionTrackArtist').title = media.artist;
       const labels = { Playing: 'Playing', Paused: 'Paused', Stopped: 'Stopped', Opened: 'Ready', Changing: 'Updating…', Unknown: 'Status unavailable' };
-      text('companionMusicStatus', actionBusy ? 'Updating…' : media.available ? labels[media.status] || 'Status unavailable' : '');
-      const controllable = active && !actionBusy && media.available && ['Playing', 'Paused', 'Stopped', 'Opened'].includes(media.status) && typeof api.mediaControl === 'function';
-      buttons.forEach(button => { button.disabled = !controllable; });
-      const label = media.status === 'Playing' ? 'Pause' : 'Play';
+      const progress = media.startable ? 'Starting…' : 'Updating…';
+      text('companionMusicStatus', actionBusy ? progress : media.available ? labels[media.status] || 'Status unavailable' : '');
+      buttons.forEach((button, index) => { button.disabled = !requestedAction(controls[index]); });
+      const label = media.startable ? 'Play Spotify' : media.status === 'Playing' ? 'Pause' : 'Play';
       node('companionMediaToggle').setAttribute('aria-label', label);
       node('companionMediaToggle').title = label;
       node('companionPlayGlyph').setAttribute('d', media.status === 'Playing' ? 'M8 5v14M16 5v14' : 'm8 5 11 7-11 7Z');
@@ -139,7 +160,7 @@
       node('companionSportsUpdated').title = clean(sports.error, 180) || 'ESPN scores may lag the broadcast.';
     }
     const monitor = createMediaMonitor({
-      read: () => typeof api.getMediaSnapshot === 'function' ? api.getMediaSnapshot() : Promise.resolve({ status: 'Closed' }),
+      read: () => typeof api.getMediaSnapshot === 'function' ? api.getMediaSnapshot() : null,
       onChange: value => { media = value; renderMusic(); }
     });
     function ready() {
@@ -154,12 +175,15 @@
       const show = ready();
       rail.hidden = !show;
       document.body.classList.toggle('companion-rail-visible', show);
-      active = show && (window.OlangaVisibility?.isVisible?.() ?? !document.hidden);
+      const visible = show && (window.OlangaVisibility?.isVisible?.() ?? !document.hidden);
+      if (visible && !active) media = checking;
+      active = visible;
       monitor.setActive(active);
       renderMusic();
     }
-    async function command(action) {
-      if (!active || actionBusy || !media.available || typeof api.mediaControl !== 'function') return;
+    async function command(control) {
+      const action = requestedAction(control);
+      if (!action) return;
       actionBusy = true; monitor.setActionPending(true); renderMusic();
       const message = node('companionMusicMessage'); message.hidden = true;
       try {
@@ -167,6 +191,7 @@
         if (disposed) return;
         if (receipt?.ok === true && receipt.verified === true) {
           if (clean(receipt.title)) media = normalizeMedia(receipt);
+          else media = checking;
         } else { text('companionMusicMessage', clean(receipt?.message, 160) || 'Spotify did not confirm that change.'); message.hidden = false; }
       } catch (_) {
         if (!disposed) { text('companionMusicMessage', 'Spotify controls are temporarily unavailable. Try again.'); message.hidden = false; }
@@ -175,7 +200,7 @@
         if (!disposed) { renderMusic(); monitor.setActionPending(false); }
       }
     }
-    for (const [name, action] of [['Previous', 'PREV'], ['Toggle', 'PLAY_PAUSE'], ['Next', 'NEXT']]) node('companionMedia' + name).addEventListener('click', () => { void command(action); });
+    buttons.forEach((button, index) => button.addEventListener('click', () => { void command(controls[index]); }));
     node('companionSportsSettings').addEventListener('click', () => {
       if (!window.OlangaSettingsNavigation?.open('user', { focus: false })) return;
       window.requestAnimationFrame(() => {
@@ -205,5 +230,5 @@
     window.addEventListener('beforeunload', dispose, { once: true });
     return Object.freeze({ dispose });
   }
-  return { normalizeMedia, sportsVisible, createMediaMonitor, mount };
+  return { normalizeMedia, playbackAction, sportsVisible, createMediaMonitor, mount };
 });

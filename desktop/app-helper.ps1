@@ -1,65 +1,18 @@
-param([switch]$Library)
+param([switch]$Library, [switch]$KeepAlive)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-public sealed class OlangaAppWindow { public long Handle; public int ProcessId; }
-public static class OlangaAppNative {
-  public delegate bool EnumProc(IntPtr window, IntPtr parameter);
-  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
-  [StructLayout(LayoutKind.Sequential)] public struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
-  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr parameter);
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
-  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int length);
-  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
-  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
-  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
-  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
-  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
-  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int process);
-  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder name);
-  public static void UsePhysicalPixels() { try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {} }
-  public static string ClassName(IntPtr window) { var text = new StringBuilder(256); GetClassName(window, text, text.Capacity); return text.ToString(); }
-  public static int ProcessId(IntPtr window) { uint id; GetWindowThreadProcessId(window, out id); return (int)id; }
-  public static string AppId(int id) {
-    IntPtr process = OpenProcess(0x1000, false, id); if (process == IntPtr.Zero) return "";
-    try { uint length = 0; if (GetApplicationUserModelId(process, ref length, null) != 122 || length > 4096) return ""; var text = new StringBuilder((int)length); return GetApplicationUserModelId(process, ref length, text) == 0 ? text.ToString() : ""; }
-    finally { CloseHandle(process); }
-  }
-  public static OlangaAppWindow[] Windows(int[] processes, string[] classes) {
-    var ids = new HashSet<int>(processes); var found = new List<OlangaAppWindow>();
-    EnumWindows((window, unused) => {
-      if (!IsWindowVisible(window)) return true;
-      if (classes.Length > 0 && Array.IndexOf(classes, ClassName(window)) < 0) return true;
-      int matched = ProcessId(window);
-      if (!ids.Contains(matched)) {
-        matched = 0;
-        EnumChildWindows(window, (child, ignored) => { int id = ProcessId(child); if (IsWindowVisible(child) && ids.Contains(id)) { matched = id; return false; } return true; }, IntPtr.Zero);
-      }
-      if (matched != 0) found.Add(new OlangaAppWindow { Handle = window.ToInt64(), ProcessId = matched });
-      return true;
-    }, IntPtr.Zero);
-    return found.ToArray();
-  }
-  public static bool Focus(long handle) { var window = new IntPtr(handle); if (IsIconic(window)) ShowWindowAsync(window, 9); SetForegroundWindow(window); return GetForegroundWindow() == window; }
-  public static Rect Bounds(long handle) { Rect bounds; if (!GetWindowRect(new IntPtr(handle), out bounds)) throw new InvalidOperationException("The app window disappeared."); return bounds; }
-  public static Rect WorkArea(long handle) { var info = new MonitorInfo(); info.Size = Marshal.SizeOf(info); if (!GetMonitorInfo(MonitorFromWindow(new IntPtr(handle), 2), ref info)) throw new InvalidOperationException("The app display could not be inspected."); return info.Work; }
+# The Windows build ships this assembly next to the script. Source checkouts
+# can still build the exact same definitions on demand.
+$interop = Join-Path $PSScriptRoot 'Olanga.Windows.dll'
+if ((Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)) -eq 'app.asar.unpacked' -and [IO.File]::Exists($interop)) {
+    try { $null = [Reflection.Assembly]::LoadFrom($interop) }
+    catch { Write-Verbose 'Using the bundled window interop source.' }
 }
-'@
+if (-not ('OlangaAppNative' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'app-native.cs')
+}
 [OlangaAppNative]::UsePhysicalPixels()
 $script:startApps = $null
 
@@ -150,6 +103,12 @@ function Invoke-KnownApp($Request) {
         if ($windows.Count -ne 1) { return New-AppFailure $app 'ambiguous-window' ($app.name + ' has multiple windows. Keep only the window you want to arrange open, then try again.') }
         if ($Request.layout -notin @('left', 'right', 'maximize')) { return New-AppFailure $app 'unsupported-layout' 'Choose left, right, or maximize.' }
         $window = $windows[0]
+        # A follow-up refers to the exact window from a previous receipt.
+        # Do not restore, focus or reposition a replacement, even in the same app.
+        $expected = $Request.expectedWindow
+        if ($null -ne $expected -and ($expected.appId -cne $app.id -or $expected.processId -ne $window.ProcessId -or $expected.windowHandle -cne [string]$window.Handle)) {
+            return New-AppFailure $app 'window-changed' ('The original ' + $app.name + ' window is no longer available. Name the app again to arrange its current window.')
+        }
         $handle = [IntPtr]$window.Handle
         $work = [OlangaAppNative]::WorkArea($window.Handle)
         if (-not (Test-SameAppWindow $app $target $window)) { return New-AppFailure $app 'window-changed' ('The ' + $app.name + ' window changed before arrangement. Check its windows and try again.') }
@@ -198,8 +157,15 @@ function Invoke-KnownApp($Request) {
     $window = $windows[0]
     $focused = $false
     # Multiple windows prove the app is open, but do not authorize choosing one.
-    $currentForeground = [OlangaAppNative]::GetForegroundWindow()
-    if ($windows.Count -eq 1 -and ($alreadyOpen -or $currentForeground -eq $originalForeground -or $currentForeground.ToInt64() -eq $window.Handle)) { $focused = [OlangaAppNative]::Focus($window.Handle) }
+    if ($windows.Count -eq 1) {
+        if (-not (Test-SameAppWindow $app $target $window)) {
+            return New-AppFailure $app 'window-changed' ('The ' + $app.name + ' window changed before it could be focused.') $dispatched
+        }
+        $currentForeground = [OlangaAppNative]::GetForegroundWindow()
+        if ($currentForeground -eq $originalForeground -or $currentForeground.ToInt64() -eq $window.Handle) {
+            $focused = [OlangaAppNative]::Focus($window.Handle)
+        }
+    }
     $message = $app.name + ' is open.'
     if ($windows.Count -gt 1) { $message += ' It has multiple windows open.' }
     elseif (-not $focused) { $message += ' Windows kept the current app in front.' }
@@ -237,27 +203,33 @@ function Invoke-SearchFallback($Request) {
 }
 
 if ($Library) { return }
-$request = $null
-try {
-    $line = [Console]::ReadLine()
-    if ($null -eq $line) { exit 0 }
-    if ($line.Length -gt 128000) { throw 'The app request is too large.' }
-    $request = $line | ConvertFrom-Json
-    switch ($request.operation) {
-        'discover' {
-            $apps = @($request.apps | ForEach-Object {
-                $target = Resolve-AppTarget $_
-                $windows = @(Get-AppWindows $_ $target)
-                $installed = $null -ne $target -and $target.kind -ne 'ambiguous'
-                $available = $installed -or $windows.Count -gt 0
-                @{ id = $_.id; installed = $installed; available = $available; windowCount = $windows.Count; status = $(if ($windows.Count -gt 0) { 'running' } elseif ($installed) { 'installed' } elseif ($target.kind -eq 'ambiguous') { 'ambiguous' } else { 'missing' }); reason = $(if (-not $available) { 'No single known installed target or verified open window was found.' } else { '' }) }
-            })
-            $result = @{ ok = $true; message = 'App capabilities checked.'; apps = $apps }
+do {
+    # Recheck installed targets on every job. Only the compiled interop and
+    # functions are shared, never a previous window, receipt or search target.
+    $script:startApps = $null
+    $request = $null
+    $result = $null
+    try {
+        $line = [Console]::ReadLine()
+        if ($null -eq $line) { exit 0 }
+        if ($line.Length -gt 128000) { throw 'The app request is too large.' }
+        $request = $line | ConvertFrom-Json
+        switch ($request.operation) {
+            'discover' {
+                $apps = @($request.apps | ForEach-Object {
+                    $target = Resolve-AppTarget $_
+                    $windows = @(Get-AppWindows $_ $target)
+                    $installed = $null -ne $target -and $target.kind -ne 'ambiguous'
+                    $available = $installed -or $windows.Count -gt 0
+                    @{ id = $_.id; installed = $installed; available = $available; windowCount = $windows.Count; status = $(if ($windows.Count -gt 0) { 'running' } elseif ($installed) { 'installed' } elseif ($target.kind -eq 'ambiguous') { 'ambiguous' } else { 'missing' }); reason = $(if (-not $available) { 'No single known installed target or verified open window was found.' } else { '' }) }
+                })
+                $result = @{ ok = $true; message = 'App capabilities checked.'; apps = $apps }
+            }
+            'open' { $result = Invoke-KnownApp $request }
+            'arrange' { $result = Invoke-KnownApp $request }
+            'search' { $result = Invoke-SearchFallback $request }
+            default { throw 'Unsupported app operation.' }
         }
-        'open' { $result = Invoke-KnownApp $request }
-        'arrange' { $result = Invoke-KnownApp $request }
-        'search' { $result = Invoke-SearchFallback $request }
-        default { throw 'Unsupported app operation.' }
-    }
-} catch { $result = @{ ok = $false; verified = $false; status = 'helper-error'; message = 'App control failed: ' + $_.Exception.GetBaseException().Message } }
-@{ id = $request.id; result = $result } | ConvertTo-Json -Compress -Depth 12 | ForEach-Object { [Console]::WriteLine($_) }
+    } catch { $result = @{ ok = $false; verified = $false; status = 'helper-error'; message = 'App control failed: ' + $_.Exception.GetBaseException().Message } }
+    @{ id = $request.id; result = $result } | ConvertTo-Json -Compress -Depth 12 | ForEach-Object { [Console]::WriteLine($_) }
+} while ($KeepAlive)

@@ -30,24 +30,73 @@ function messageList(messages) {
   if (total > 24000 || result[result.length - 1].role !== 'user') throw new Error('Conversation is too long or lacks a user question.');
   return [{ role: 'system', content: CONVERSATION_INSTRUCTION }, ...result];
 }
-async function boundedJSON(response, limit = 262144) {
-  if (!response.body?.getReader) throw new Error('The local server returned no response body.');
-  const reader = response.body.getReader(), chunks = [];
-  let bytes = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read(); if (done) break;
-      bytes += value.byteLength;
-      if (bytes > limit) throw new Error('Local conversation response was too large.');
-      chunks.push(Buffer.from(value));
-    }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } finally { try { await reader.cancel(); } catch (_) {} }
+function discardStream(stream) {
+  try { Promise.resolve(stream?.cancel?.()).catch(() => {}); } catch (_) {}
 }
+
+// A local server or adapter can leave fetch, read or cancellation pending.
+// Keep one abort listener per request, including during the initial fetch.
+async function localBytes(fetchImpl, url, payload, signal, limit) {
+  let reader, onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  async function receive() {
+    signal.throwIfAborted();
+    const response = await fetchImpl(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit',
+      redirect: 'error', cache: 'no-store', signal, body: JSON.stringify(payload)
+    });
+    if (signal.aborted || !response.ok || !response.body?.getReader ||
+        Number(response.headers?.get?.('content-length')) > limit) {
+      discardStream(response.body);
+      throw new Error('Invalid local response.');
+    }
+    reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) throw new Error('Local response was too large.');
+      if (value.byteLength) chunks.push(value);
+    }
+    if (chunks.length === 1) {
+      const bytes = chunks[0];
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    return Buffer.concat(chunks, size);
+  }
+  try { return await Promise.race([receive(), cancelled]); }
+  finally {
+    signal.removeEventListener('abort', onAbort);
+    if (reader) {
+      discardStream(reader);
+      try { reader.releaseLock?.(); } catch (_) {}
+    }
+  }
+}
+
+// Validate canonical PCM without decoding and re-encoding every Live packet.
+// The last base64 character has two unused bits per padding character.
+const base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function pcmByteLength(value, maxBytes) {
+  if (typeof value !== 'string' || !value.length || value.length % 4 ||
+      value.length > Math.ceil(maxBytes / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return 0;
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  if (padding) {
+    const last = base64Alphabet.indexOf(value[value.length - padding - 1]);
+    if (last & ((1 << (2 * padding)) - 1)) return 0;
+  }
+  const bytes = value.length / 4 * 3 - padding;
+  return bytes <= maxBytes && bytes % 2 === 0 ? bytes : 0;
+}
+
 function validPCM(value, maxBytes) {
-  if (typeof value !== 'string' || value.length > Math.ceil(maxBytes / 3) * 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
-  const bytes = Buffer.from(value, 'base64');
-  return bytes.length > 0 && bytes.length <= maxBytes && bytes.length % 2 === 0 && bytes.toString('base64') === value;
+  return pcmByteLength(value, maxBytes) > 0;
 }
 
 function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImpl = globalThis.WebSocket,
@@ -66,11 +115,8 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
     const controller = new AbortController(); localRequests.set(requestId, controller);
     const timeout = setTimeout(() => controller.abort(), localTimeoutMs);
     try {
-      const response = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        credentials: 'omit', redirect: 'error', cache: 'no-store', signal: controller.signal,
-        body: JSON.stringify({ model, messages, stream: false, max_tokens: 1024 }) });
-      if (!response.ok) throw new Error('The local server did not accept the request.');
-      const result = await boundedJSON(response);
+      const bytes = await localBytes(fetchImpl, url, { model, messages, stream: false, max_tokens: 1024 }, controller.signal, 262144);
+      const result = JSON.parse(bytes.toString('utf8'));
       if (controller.signal.aborted) throw new Error('Local conversation was cancelled or timed out.');
       const message = result?.choices?.[0]?.message;
       if (message?.tool_calls || message?.function_call || typeof message?.content !== 'string' || !message.content.trim() || message.content.length > 24000) throw new Error('The local server returned an unsupported reply.');
@@ -90,19 +136,9 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
     const controller = new AbortController(); localRequests.set(payload.requestId, controller);
     const timeout = setTimeout(() => controller.abort(), localTimeoutMs);
     try {
-      const response = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit',
-        redirect: 'error', cache: 'no-store', signal: controller.signal,
-        body: JSON.stringify({ model, voice: payload.voice, input: payload.text, response_format: 'wav' }) });
-      if (!response.ok || !response.body?.getReader) throw new Error('Local speech failed.');
-      const reader = response.body.getReader(), chunks = []; let size = 0;
-      try {
-        while (true) {
-          const { value, done } = await reader.read(); if (done) break;
-          size += value.byteLength; if (size > 10485760) throw new Error('Local speech is too large.');
-          chunks.push(Buffer.from(value));
-        }
-      } finally { try { await reader.cancel(); } catch (_) {} }
-      const buffer = Buffer.concat(chunks);
+      const buffer = await localBytes(fetchImpl, url, {
+        model, voice: payload.voice, input: payload.text, response_format: 'wav'
+      }, controller.signal, 10485760);
       if (controller.signal.aborted) throw new Error('Cancelled');
       if (buffer.length < 44 || buffer.toString('ascii', 0, 4) !== 'RIFF' || buffer.toString('ascii', 8, 12) !== 'WAVE') throw new Error('Local speech did not return WAV audio.');
       return { ok: true, audioBase64: buffer.toString('base64'), mimeType: 'audio/wav', backend: 'local' };
@@ -124,14 +160,20 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
     if (typeof WebSocketImpl !== 'function') throw new Error('Live conversation is unavailable in this runtime.');
     const session = { id: randomUUID(), ready: false, closed: false, audioSeconds: 0 };
     live = session;
-    let key;
-    try { key = await getGeminiKey(); }
-    catch (_) { finish(session, 'The saved Gemini key could not be read.', true); throw new Error('The saved Gemini key could not be read.'); }
-    if (session.closed || disposed) throw new Error('Live conversation was cancelled.');
-    if (typeof key !== 'string' || !key.trim()) { finish(session, 'Save a Gemini key before starting Live conversation.', true); throw new Error('Save a Gemini key before starting Live conversation.'); }
-    return new Promise((resolve, reject) => {
+    const started = new Promise((resolve, reject) => {
       session.resolve = resolve; session.reject = reject;
-      session.setupTimer = setTimeout(() => finish(session, 'Live conversation did not connect in time.', true), setupTimeoutMs);
+    });
+    // Stop and the setup deadline also cover a delayed credential store.
+    session.setupTimer = setTimeout(() => finish(session, 'Live conversation did not connect in time.', true), setupTimeoutMs);
+    connect().catch(() => finish(session, 'Live conversation could not connect.', true));
+    return started;
+
+    async function connect() {
+      let key;
+      try { key = await getGeminiKey(); }
+      catch (_) { finish(session, 'The saved Gemini key could not be read.', true); return; }
+      if (session.closed || disposed) return;
+      if (typeof key !== 'string' || !key.trim()) { finish(session, 'Save a Gemini key before starting Live conversation.', true); return; }
       session.sessionTimer = setTimeout(() => finish(session, 'The ten-minute Live preview ended. Start again to continue.'), sessionTimeoutMs);
       session.sessionTimer.unref?.();
       try {
@@ -181,7 +223,7 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
         });
         socket.binaryType = 'arraybuffer';
       } catch (_) { key = null; finish(session, 'Live conversation could not connect.', true); }
-    });
+    }
   }
   function currentSession(id) {
     if (!live || live.closed || !live.ready || live.id !== id) throw new Error('Live conversation is not active.');
@@ -189,8 +231,9 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
   }
   function sendLiveAudio({ sessionId, audioBase64, sampleRate } = {}) {
     const session = currentSession(sessionId);
-    if (![16000, 24000, 32000, 44100, 48000].includes(sampleRate) || !validPCM(audioBase64, 32768)) throw new Error('Invalid Live microphone audio.');
-    session.audioSeconds += Buffer.from(audioBase64, 'base64').length / (2 * sampleRate);
+    const length = pcmByteLength(audioBase64, 32768);
+    if (!length || ![16000, 24000, 32000, 44100, 48000].includes(sampleRate)) throw new Error('Invalid Live microphone audio.');
+    session.audioSeconds += length / (2 * sampleRate);
     if (session.audioSeconds > 600 || session.socket.bufferedAmount > 1048576) { finish(session, 'Live conversation could not keep up with audio. Start again when ready.', true); throw new Error('Live audio limit reached.'); }
     try { session.socket.send(JSON.stringify({ realtimeInput: { audio: { data: audioBase64, mimeType: `audio/pcm;rate=${sampleRate}` } } })); }
     catch (_) { finish(session, 'Live audio connection failed.', true); throw new Error('Live audio connection failed.'); }
@@ -202,7 +245,12 @@ function createConversationBackends({ fetchImpl = globalThis.fetch, WebSocketImp
     catch (_) { finish(session, 'Live audio connection failed.', true); }
     return { ok: true };
   }
-  function stopLive({ sessionId } = {}) { if (live && (!sessionId || live.id === sessionId)) finish(live, 'Live conversation stopped.'); return { ok: true }; }
+  function stopLive({ sessionId } = {}) {
+    if (live && (!sessionId || live.id === sessionId)) {
+      finish(live, live.ready ? 'Live conversation stopped.' : 'Live conversation was cancelled.');
+    }
+    return { ok: true };
+  }
   function cancelAll() { for (const controller of localRequests.values()) controller.abort(); stopLive(); return { ok: true }; }
   function dispose() { disposed = true; cancelAll(); }
   return { localReply, synthesizeLocal, cancelLocal, cancelAll, startLive, sendLiveAudio, endLiveAudio, stopLive, dispose };

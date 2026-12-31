@@ -16,21 +16,27 @@
     const voiceNeeded = speechInput !== 'cloud' || !!gemini.configured;
     const phrase = audio.phrase;
     const currentPhrase = fresh(phrase, now) && phrase.currentDevice !== false && (typeof mic.preferredDeviceId !== 'string' || phrase.deviceId === mic.preferredDeviceId);
+    const manual = mic.talkOnDemand === true;
 
     if (mic.inputs === 0) add('microphone', 'Microphone', 'fail', 'Windows reports no microphone.', 'Connect a microphone, then refresh the device list in Audio setup.', 'audio-setup');
     else if (mic.muted) add('microphone', 'Microphone', 'warn', 'The microphone is muted in Olanga.', 'Unmute on the home screen, then run the local phrase check.', 'audio-setup');
-    else if (!mic.active && voiceNeeded) add('microphone', 'Microphone', 'warn', 'The microphone is not listening.', 'Choose a microphone in Audio setup and check Windows microphone access.', 'audio-setup');
-    else if (!mic.active) add('microphone', 'Microphone', 'info', 'Voice input is off. Typed local commands remain available.', 'Choose on-device speech or configure cloud speech in Core settings.', 'audio-setup', false);
+    else if (!mic.active && voiceNeeded && !manual) add('microphone', 'Microphone', 'warn', 'The microphone is not listening.', 'Choose a microphone in Audio setup and check Windows microphone access.', 'audio-setup');
+    else if (!mic.active && !voiceNeeded) add('microphone', 'Microphone', 'info', 'Voice input is off. Typed local commands remain available.', 'Choose on-device speech or configure cloud speech in Core settings.', 'audio-setup', false);
     else if (currentPhrase && phrase.verified === true) add('microphone', 'Microphone', 'ok', 'The selected microphone passed the local phrase check. No audio was uploaded.', 'Run another check after changing your audio devices.', 'audio-setup');
     else if (currentPhrase && phrase.verified === false) add('microphone', 'Microphone', 'warn', 'The local phrase check did not recognize the complete test phrase.', 'Check the selected device, input level and background noise, then try again.', 'audio-setup');
+    else if (!mic.active && manual) add('microphone', 'Microphone', 'info', 'Push-to-talk only is on. The microphone opens when you ask to use it.', 'Try Talk on Home or run the local phrase check.', 'audio-setup', false);
     else add('microphone', 'Microphone', 'info', 'A microphone stream is active. Recognition has not been verified for this device.', 'Run the local phrase check in Audio setup.', 'audio-setup', false);
 
     const wake = snapshot.wakeWord || {};
-    if (!voiceNeeded) add('wake-word', 'Wake word', 'info', 'The wake word starts after voice input is enabled.', '', 'audio-setup', false);
+    if (manual) add('wake-word', 'Wake word', 'info', 'Wake words are paused while push-to-talk only is on.', 'Change voice activation in User preferences.', 'user-settings', false);
+    else if (!voiceNeeded) add('wake-word', 'Wake word', 'info', 'The wake word starts after voice input is enabled.', '', 'audio-setup', false);
     else if (!wake.ready) add('wake-word', 'Wake word', 'warn', 'The offline wake-word model is not loaded.', 'Check Audio setup. If loading still fails, restart Olanga to reload the bundled model.', 'audio-setup');
     else add('wake-word', 'Wake word', 'info', 'The local wake-word model is loaded. This does not verify a real wake-word detection.', 'Try your wake phrase after the local microphone check.', 'audio-setup', false);
 
-    if (speechInput !== 'cloud') add('speech', 'Speech recognition', 'info', 'On-device English recognition is selected. Each transcript is reviewed before anything runs.', 'Use the local phrase check to assess this microphone; it does not test every command.', 'audio-setup', false);
+    if (speechInput === 'offline' && snapshot.quickSpeech === true) add('speech', 'Speech recognition', 'info',
+      'Simple push-to-talk commands can run after on-device recognition. Volume changes and wake-word commands still need review.',
+      'Change the review setting under Speech recognition in Core settings.', 'core-settings', false);
+    else if (speechInput !== 'cloud') add('speech', 'Speech recognition', 'info', 'On-device English recognition is selected. Each transcript is reviewed before anything runs.', 'Use the local phrase check to assess this microphone.', 'audio-setup', false);
     else if (gemini.configured) add('speech', 'Speech recognition', 'info', 'Cloud recognition is configured. A saved key or text connection test does not verify transcription.', 'Try a voice request after checking the microphone.', 'audio-setup', false);
     else add('speech', 'Speech recognition', 'warn', 'Voice requests need a Gemini key or on-device speech. Typed local commands still work.', 'Add a key or choose on-device recognition in Core settings.', 'core-settings');
 
@@ -73,10 +79,11 @@
     }
 
     const shortcut = snapshot.pushToTalk || {};
-    if (!shortcut.value || shortcut.value === 'off') add('shortcut', 'Push-to-talk', 'info', 'Off. Choose a shortcut in User settings to talk without the wake word.', '', 'user-settings', true);
+    if (!shortcut.value || shortcut.value === 'off') add('shortcut', 'Push-to-talk', 'info', manual && voiceNeeded ? 'Use Talk on Home. You can also set a shortcut in User preferences.' : 'Off. Choose a shortcut in User settings to talk without the wake word.', '', 'user-settings', true);
     else if (!shortcut.registered) add('shortcut', 'Push-to-talk', 'warn', `${shortcut.label || shortcut.value} is already used by another app.`, 'Choose a different shortcut in User settings.', 'user-settings');
     else add('shortcut', 'Push-to-talk', 'ok', `Press ${shortcut.label || shortcut.value} anywhere to talk.`);
-    if (snapshot.app?.version) add('version', 'Version', 'info', `Olanga ${snapshot.app.version}${snapshot.app.packaged === false ? ', running from source' : ''}.`, 'Check Apps & updates for a newer release.', 'check-updates', true);
+    if (snapshot.app?.preview) add('version', 'Version', 'info', `Olanga ${snapshot.app.version} local preview. Settings and updates are separate from your installed app.`);
+    else if (snapshot.app?.version) add('version', 'Version', 'info', `Olanga ${snapshot.app.version}${snapshot.app.packaged === false ? ', running from source' : ''}.`, 'Check Apps & updates for a newer release.', 'check-updates', true);
     return checks;
   }
   function summarize(checks) {

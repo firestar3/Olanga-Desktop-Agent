@@ -4,7 +4,19 @@
   else root.OlangaTurnLifecycle = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'awaiting-input', 'timed-out', 'unverified']);
-  const copy = value => JSON.parse(JSON.stringify(value));
+  // Turn fields and normal step fields are scalars. Copy the records
+  // directly, reserving a deep copy for any structured step metadata.
+  const copySteps = steps => steps.map(step => {
+    const result = { ...step };
+    for (const key in result) {
+      if (result[key] && typeof result[key] === 'object') result[key] = structuredClone(result[key]);
+    }
+    return result;
+  });
+  const copy = turn => ({
+    ...turn, steps: copySteps(turn.steps),
+    speechStatus: turn.speechStatus && typeof turn.speechStatus === 'object' ? structuredClone(turn.speechStatus) : turn.speechStatus
+  });
   function create({ now = Date.now, schedule = setTimeout, unschedule = clearTimeout, onChange = () => {}, onStall = () => {}, onTimeout = () => {}, timeoutMs = 120000, stallMs = 12000 } = {}) {
     let sequence = 0, current = null, deadline, notice;
     const emit = () => { try { onChange(copy(current)); } catch (_) {} };
@@ -40,7 +52,7 @@
         if (!owns(id) || !['recognizing', 'planning', 'working', 'speaking', 'awaiting-review'].includes(phase)) return false;
         current.phase = phase; current.phaseStartedAt = now(); if (phase === 'awaiting-review') clear(); else arm(id); emit(); return true;
       },
-      steps(id, steps) { if (owns(id)) { current.steps = copy(steps); emit(); } },
+      steps(id, steps) { if (owns(id)) { current.steps = copySteps(steps); emit(); } },
       actionsFinished(id) { if (owns(id) && current.actionsFinishedAt === null) { current.actionsFinishedAt = now(); emit(); } },
       playbackStarted(id) { if (owns(id) && current.playbackStartedAt === null) { current.playbackStartedAt = now(); emit(); } },
       playbackFinished(id, status) { if (owns(id)) { current.playbackFinishedAt = now(); current.speechStatus = status; emit(); } },

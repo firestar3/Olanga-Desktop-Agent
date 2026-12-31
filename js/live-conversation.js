@@ -23,6 +23,7 @@
     // Dispatch stop before yielding, so an immediate new Start cannot be
     // disconnected by this session's late cleanup.
     let closing; try { closing = api()?.conversationLiveStop?.(previous ? { sessionId: previous } : {}); } catch (_) {}
+    window.OlangaAudioInput?.closeLive?.();
     if (typeof resetMicrophoneRecognition === 'function') resetMicrophoneRecognition();
     if (currentState === State.LISTENING || currentState === State.SPEAKING) setState(State.IDLE);
     notify({ phase: 'idle', message: typeof message === 'string' ? message : '' });
@@ -33,27 +34,36 @@
     if (!playback || event.sampleRate !== 24000) return;
     if (nextAudioTime - playback.currentTime > 12) { stop('Live playback could not keep up. Start again when ready.'); return; }
     try {
-      const binary = atob(event.audioBase64);
-      if (!binary.length || binary.length > 524288 || binary.length % 2) throw new Error('Invalid PCM');
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
-      const view = new DataView(bytes.buffer), samples = new Float32Array(bytes.length / 2);
+      if (typeof event.audioBase64 !== 'string' || event.audioBase64.length > Math.ceil(524288 / 3) * 4) throw new Error('Invalid PCM');
+      const bytes = decodeBase64ToUint8Array(event.audioBase64);
+      if (!bytes.length || bytes.length > 524288 || bytes.length % 2) throw new Error('Invalid PCM');
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const buffer = playback.createBuffer(1, bytes.length / 2, 24000);
+      const samples = buffer.getChannelData(0);
       for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
-      const buffer = playback.createBuffer(1, samples.length, 24000); buffer.copyToChannel(samples, 0);
       const source = playback.createBufferSource(); source.buffer = buffer; source.connect(playback.destination);
       const at = Math.max(playback.currentTime + 0.015, nextAudioTime);
       sources.add(source); source.onended = () => { sources.delete(source); source.disconnect(); };
       source.start(at); nextAudioTime = at + buffer.duration;
     } catch (_) { stop('Live audio playback failed.'); }
   }
+  function microphoneUnavailable() {
+    return isMicMuted || !micStream || micStream.active === false;
+  }
   async function start({ model } = {}) {
     if (active || starting) throw new Error('Live conversation is already active.');
     if (!api()?.conversationLiveStart || !api()?.onConversationLiveEvent) throw new Error('Live conversation is unavailable.');
-    if (isMicMuted || !micStream || micStream.active === false) throw new Error('Unmute and enable voice input before starting Live conversation.');
+    const manual = window.OlangaAudioInput?.snapshot?.()?.talkOnDemand;
+    if (isMicMuted || (!manual && (!micStream || micStream.active === false))) throw new Error('Unmute and enable voice input before starting Live conversation.');
     if (currentState !== State.IDLE || window.OlangaDesktop?.isBusy?.()) throw new Error('Finish the current request before starting Live conversation.');
     const token = ++generation; starting = true;
     notify({ phase: 'connecting', inputText: '', outputText: '', message: '' });
     try {
+      if (manual) {
+        const opened = await window.OlangaAudioInput.openLive();
+        if (generation !== token) return;
+        if (!opened || isMicMuted || !micStream || micStream.active === false) throw new Error('Couldn’t open the microphone for Live conversation.');
+      }
       // A user click creates/resumes output. No microphone audio crosses IPC
       // until the setup handshake has completed and this session is active.
       playback = new AudioContext({ sampleRate: 24000 }); await playback.resume();
@@ -72,7 +82,7 @@
       sessionId = result.sessionId; active = true; starting = false;
       setState(State.LISTENING); notify({ phase: 'active', message: 'Live conversation is sending microphone audio to Gemini. Desktop actions are unavailable here.' });
       muteMonitor = setInterval(() => {
-        if (isMicMuted || !micStream || micStream.active === false) stop('Live conversation stopped because the microphone is unavailable or muted.');
+        if (microphoneUnavailable()) stop('Live conversation stopped because the microphone is unavailable or muted.');
         else if (typeof isTtsMuted !== 'undefined' && isTtsMuted) clearPlayback();
       }, 100);
       return result;
@@ -85,20 +95,35 @@
     if (sending) return;
     sending = true;
     try {
-      while (active && token === generation && outgoing.length) await api().conversationLiveAudio(outgoing.shift());
+      while (active && token === generation && outgoing.length) {
+        // A previous send can finish after a mute or disconnect. Never drain
+        // queued audio while waiting for the periodic monitor to notice.
+        if (microphoneUnavailable()) {
+          await stop('Live conversation stopped because the microphone is unavailable.');
+          return;
+        }
+        await api().conversationLiveAudio(outgoing.shift());
+      }
     } catch (_) { if (token === generation) await stop('Live audio could not be sent. Start again when ready.'); }
     finally { if (token === generation) sending = false; }
   }
   function acceptSamples(samples, sampleRate) {
-    if (!active || isMicMuted) return;
+    if (!active || microphoneUnavailable()) return;
     if (outgoing.length >= 16) { stop('Live conversation could not keep up with the microphone.'); return; }
     const bytes = new Uint8Array(samples.length * 2), view = new DataView(bytes.buffer);
     for (let i = 0; i < samples.length; i++) {
       const value = Math.max(-1, Math.min(1, Number.isFinite(samples[i]) ? samples[i] : 0));
       view.setInt16(i * 2, value < 0 ? value * 32768 : value * 32767, true);
     }
-    let binary = ''; for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-    outgoing.push({ sessionId, sampleRate, audioBase64: btoa(binary) }); flush(generation);
+    let audioBase64;
+    if (typeof bytes.toBase64 === 'function') audioBase64 = bytes.toBase64();
+    else {
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      audioBase64 = btoa(binary);
+    }
+    outgoing.push({ sessionId, sampleRate, audioBase64 });
+    flush(generation);
   }
   window.OlangaLiveConversation = { start, stop, acceptSamples, clearPlayback,
     isActive: () => active || starting,

@@ -53,18 +53,25 @@ app.whenReady().then(async () => {
       assert.ok(Math.abs(diameter - 32 * (fields.hovered || fields.menuOpen ? 1.12 : 1)) < .1, 'native hit geometry matches the painted orb');
       fs.writeFileSync(path.join(output, name + '.png'), (await window.webContents.capturePage()).toPNG());
     }
-    const layout = await window.webContents.executeJavaScript(`({
-      menuButtons: document.querySelectorAll('#quickMenu button').length,
-      menuHeight: document.getElementById('quickMenu').clientHeight,
-      scrollHeight: document.getElementById('quickMenu').scrollHeight,
-      orb: { x: document.getElementById('light').offsetLeft, y: document.getElementById('light').offsetTop, width: document.getElementById('light').offsetWidth },
-      focused: document.activeElement?.textContent,
-      hidden: document.getElementById('quickMenu').hidden
-    })`);
+    const menuLayout = () => window.webContents.executeJavaScript(`(() => {
+      const menu = document.getElementById('quickMenu');
+      const light = document.getElementById('light');
+      const buttons = [...menu.querySelectorAll('button')].filter(button => button.getClientRects().length > 0);
+      return {
+        menuButtons: buttons.length,
+        composeVisible: buttons.includes(document.getElementById('replyCompose')),
+        fits: menu.scrollHeight <= menu.clientHeight && menu.scrollWidth <= menu.clientWidth,
+        orb: { x: light.offsetLeft, y: light.offsetTop, width: light.offsetWidth },
+        focused: document.activeElement?.textContent,
+        hidden: menu.hidden
+      };
+    })()`);
+    const layout = await menuLayout();
     assert.equal(layout.menuButtons, 8);
+    assert.equal(layout.composeVisible, false);
     assert.equal(layout.hidden, false);
     assert.deepEqual(layout.orb, { x: 254, y: 368, width: 32 });
-    assert.ok(layout.scrollHeight <= layout.menuHeight, 'menu fits without clipping or scrolling: ' + JSON.stringify(layout));
+    assert.ok(layout.fits, 'menu fits without clipping or scrolling: ' + JSON.stringify(layout));
     assert.ok(layout.focused.includes('Review my screen'), 'keyboard focus starts at first shortcut');
     const keyboardStart = actions.length;
     await window.webContents.executeJavaScript(`for (const key of ['1', '3', '5']) document.dispatchEvent(new KeyboardEvent('keydown', { key }));`);
@@ -96,6 +103,25 @@ app.whenReady().then(async () => {
     assert.deepEqual(actions.filter((action) => action.type === 'hide'), [{ type: 'hide', duration: '5-seconds' }, { type: 'hide', duration: '1-hour' }]);
     assert.ok(actions.some((action) => action.type === 'open-app'));
     assert.ok(actions.some((action) => action.type === 'close'));
+    window.webContents.send('status-overlay-snapshot', { ...snapshot, quietEnabled: true });
+    const quietLayout = await menuLayout();
+    assert.equal(quietLayout.menuButtons, 9);
+    assert.equal(quietLayout.composeVisible, true);
+    assert.ok(quietLayout.fits, 'the Type button fits in the menu when responses are muted');
+    const composeStart = actions.length;
+    const composeFocus = await window.webContents.executeJavaScript(`(() => {
+      document.querySelector('#quickActions button').focus();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true }));
+      const previous = document.activeElement.id;
+      document.activeElement.click();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+      return { previous, next: document.activeElement.getAttribute('aria-keyshortcuts') };
+    })()`);
+    assert.deepEqual(composeFocus, { previous: 'replyCompose', next: '1' }, 'Type is in the muted menu tab order');
+    await pause(30);
+    assert.deepEqual(actions.slice(composeStart), [{ type: 'compose' }]);
+    window.webContents.send('status-overlay-snapshot', snapshot);
+    assert.equal((await menuLayout()).composeVisible, false, 'Type disappears when audio replies resume');
     assert.ok(trustedSenders.length && trustedSenders.every(Boolean), 'isolated session keeps the real IPC sender, main frame, and exact trusted file URL');
     const loadedFont = await window.webContents.executeJavaScript(`(async () => {
       await document.fonts.load('500 12px Outfit');
@@ -289,9 +315,21 @@ app.whenReady().then(async () => {
     };
     const input = async event => { window.webContents.sendInputEvent(event); await pause(40); };
     const inputKey = async (keyCode, modifiers = []) => {
-      await input({ type: 'keyDown', keyCode, modifiers });
-      if (keyCode === 'Enter' || keyCode === 'Space') await input({ type: 'char', keyCode: keyCode === 'Enter' ? '\r' : ' ', modifiers });
-      await input({ type: 'keyUp', keyCode, modifiers });
+      // Wait for Chromium to deliver this press, including the native button
+      // click on Enter or Space. Fixed waits can finish before a busy renderer runs.
+      await window.webContents.executeJavaScript(`
+        window.__overlayKeyReleased = new Promise(resolve => {
+          window.addEventListener('keyup', event => {
+            requestAnimationFrame(() => resolve(event.key));
+          }, { once: true, capture: true });
+        });
+        void 0;
+      `);
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+      if (keyCode === 'Enter' || keyCode === 'Space') window.webContents.sendInputEvent({ type: 'char', keyCode: keyCode === 'Enter' ? '\r' : ' ', modifiers });
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+      const released = await window.webContents.executeJavaScript('window.__overlayKeyReleased');
+      assert.equal(released, ({ Up: 'ArrowUp', Down: 'ArrowDown', Space: ' ' })[keyCode] || keyCode);
     };
     const handleState = () => window.webContents.executeJavaScript(`(() => {
       const handle = document.getElementById('sportsHandle'), card = document.getElementById('sportsCard'), content = document.getElementById('sportsContent');

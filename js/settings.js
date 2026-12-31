@@ -32,6 +32,8 @@ function renderPushToTalkStatus() {
     : pending ? `Setting up ${label}…`
       : registered ? `Press ${label} anywhere to talk. Press it again to send right away.`
         : `${label} is already used by another app. Choose a different shortcut.`;
+  if (typeof talkOnDemand !== 'undefined' && talkOnDemand && typeof currentState !== 'undefined' &&
+      currentState === State.IDLE && !isMicMuted && typeof hint !== 'undefined') hint.textContent = manualTalkHint();
 }
 
 // Registration happens in the main process; only an actual change (or an
@@ -345,12 +347,18 @@ async function persistGeminiKeys(keys = apiKeys) {
   }
 }
 
+function setActiveNvidiaKey(value) {
+  if (value === nvidiaApiKey) return;
+  nvidiaApiKey = value;
+  if (typeof resetMagpieAudio === 'function') resetMagpieAudio();
+}
+
 async function persistNvidiaKey(candidate = nvidiaApiKey) {
   try {
     const value = OlangaNvidiaKey.normalizeNvidiaKey(String(candidate || ''));
     if (!window.electronAPI?.secureStoreSet) throw new Error('Secure storage unavailable');
     await window.electronAPI.secureStoreSet(NVIDIA_KEY_STORE, value);
-    nvidiaApiKey = value;
+    setActiveNvidiaKey(value);
     removeLegacyKeys(['olanga_nvidia_key']);
     return true;
   } catch (error) {
@@ -515,7 +523,7 @@ async function loadStoredKeys() {
       if (legacy && await persistNvidiaKey(legacy)) storedNvidiaKey = nvidiaApiKey;
     }
   } catch (error) { console.warn('[Olanga] Failed to load Magpie key:', error.message); }
-  nvidiaApiKey = storedNvidiaKey;
+  setActiveNvidiaKey(storedNvidiaKey);
   return { geminiKeys: storedKeys, nvidiaKey: storedNvidiaKey };
 }
 
@@ -570,15 +578,59 @@ async function handleAddKeyFromSettings() {
   }
 }
 
+function voiceInputConfigured() {
+  if (apiKey) return true;
+  const store = window.OlangaWorkspace;
+  const mode = store?.speechInput?.() || store?.snapshot?.().speechInput;
+  return mode === 'offline' || mode === 'offline-general';
+}
+
+function bindSpeechInputSettings() {
+  const select = document.getElementById('speechInputSelect');
+  if (!select || !window.OlangaWorkspace) return;
+  const quick = document.getElementById('quickSpeechToggle');
+  const row = document.getElementById('quickSpeechSetting');
+  const hint = document.getElementById('speechInputHint');
+  const defaultHint = hint?.textContent;
+  function sync() {
+    if (hint) hint.textContent = select.value === 'offline-general'
+      ? 'Speak naturally. Format text can add punctuation during review. Dictation audio stays on this PC. Questions and screen tasks still use Gemini.'
+      : defaultHint;
+    if (!quick || !row) return;
+    row.hidden = select.value !== 'offline';
+    quick.disabled = row.hidden;
+    quick.checked = !row.hidden && window.OlangaWorkspace.quickSpeech();
+  }
+  select.value = window.OlangaWorkspace.speechInput();
+  sync();
+  select.addEventListener('change', async () => {
+    const change = changeSpeechInput(select);
+    sync();
+    await change;
+    sync();
+  });
+  quick?.addEventListener('change', () => {
+    try { window.OlangaWorkspace.preference('quickSpeech', quick.checked); }
+    catch (error) { showError(error.message); }
+    sync();
+  });
+}
+
 async function changeSpeechInput(select) {
   const version = ++speechInputChangeVersion;
   try {
     window.OlangaWorkspace.preference('speechInput', select.value);
-    if (!micStream && (apiKey || select.value !== 'cloud')) {
+    if (!voiceInputConfigured()) {
+      stopUnavailableSpeechInput();
+      return;
+    }
+    if (typeof refreshCommandPreparation === 'function') refreshCommandPreparation();
+    if (!micStream) {
       await initVosk({ microphone: true });
       if (version !== speechInputChangeVersion) return;
-      // Recheck after model loading: keyless cloud input does not need a mic.
-      if (apiKey || window.OlangaWorkspace.snapshot().speechInput !== 'cloud') await initMicrophone();
+      if (voiceInputConfigured()) await initMicrophone();
+    } else {
+      await retryWakeOnInputChange();
     }
   } catch (error) {
     if (version !== speechInputChangeVersion) return;
@@ -664,8 +716,27 @@ async function removeGeminiKey(index) {
     apiKeys = keys;
     if (apiKey === removed) apiKey = keys[0] || '';
     currentKeyIndex = Math.max(0, keys.indexOf(apiKey));
+    if (!voiceInputConfigured()) {
+      ++speechInputChangeVersion;
+      stopUnavailableSpeechInput();
+    }
     renderKeyList();
   } finally { savingSettingsGeminiKey = false; }
+}
+
+function handleAssistantEscape(event) {
+  // Escape dismisses the current IME candidate before it cancels a turn.
+  if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+  window.OlangaAudioInput?.cancelOpening?.();
+  if (typeof cancelAssistantRequest === 'function') cancelAssistantRequest();
+  if (currentState === State.SPEAKING || currentState === State.LISTENING || currentState === State.THINKING) {
+    try { if (typeof clearSpeakingWatchdog === 'function') clearSpeakingWatchdog(); } catch (_) {}
+    try { if (currentTTSAudio) currentTTSAudio.pause(); } catch (_) {}
+    currentTTSAudio = null;
+    try { synthesis.cancel(); } catch (_) {}
+    try { if (typeof cancelFollowUpWindow === 'function') cancelFollowUpWindow(); } catch (_) {}
+    setState(State.IDLE);
+  }
 }
 
 // ---- Initialize ----
@@ -680,6 +751,12 @@ async function init() {
 
   // Restore location / features / voice prefs before wiring UI.
   const prefs = await loadAppPreferences();
+
+  // Restore mute before even requesting a capture stream. Voice setup can
+  // start synchronously while the local recognition model is still loading.
+  try { initAudioControls(); } catch (error) {
+    console.warn('[Olanga] initAudioControls failed:', error.message);
+  }
 
   if (geminiKeys.length > 0) {
     apiKeys = geminiKeys;
@@ -697,10 +774,6 @@ async function init() {
     restartSetupIntro();
   }
 
-  // Audio controls / voice settings (independent of API keys)
-  try { initAudioControls(); } catch (error) {
-    console.warn('[Olanga] initAudioControls failed:', error.message);
-  }
   try { initVoiceSettings(); } catch (error) {
     console.warn('[Olanga] initVoiceSettings failed:', error.message);
   }
@@ -715,19 +788,7 @@ async function init() {
   if (titlebar && window.electronAPI?.expandWindow) {
     titlebar.addEventListener('dblclick', () => window.electronAPI.expandWindow());
   }
-  // Escape forces idle if TTS/listening gets stuck (blue/green orb).
-  window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (typeof cancelAssistantRequest === 'function') cancelAssistantRequest();
-    if (currentState === State.SPEAKING || currentState === State.LISTENING || currentState === State.THINKING) {
-      try { if (typeof clearSpeakingWatchdog === 'function') clearSpeakingWatchdog(); } catch (_) {}
-      try { if (currentTTSAudio) currentTTSAudio.pause(); } catch (_) {}
-      currentTTSAudio = null;
-      try { synthesis.cancel(); } catch (_) {}
-      try { if (typeof cancelFollowUpWindow === 'function') cancelFollowUpWindow(); } catch (_) {}
-      setState(State.IDLE);
-    }
-  });
+  window.addEventListener('keydown', handleAssistantEscape);
   if (getKeyLink) {
     getKeyLink.addEventListener('click', () => {
       window.electronAPI.openExternal('https://aistudio.google.com/apikey');
@@ -742,11 +803,7 @@ async function init() {
     try { localStorage.setItem('olanga_local_setup', 'true'); } catch (_) {}
     showMainScreen({ voice: false });
   });
-  const speechInputSelect = document.getElementById('speechInputSelect');
-  if (speechInputSelect && window.OlangaWorkspace) {
-    speechInputSelect.value = window.OlangaWorkspace.snapshot().speechInput;
-    speechInputSelect.addEventListener('change', () => changeSpeechInput(speechInputSelect));
-  }
+  bindSpeechInputSettings();
   const setupForm = document.getElementById('setupForm');
   if (setupForm) {
     setupForm.addEventListener('submit', (e) => {
@@ -951,6 +1008,27 @@ async function init() {
   // Typing is a strong hint that a request is coming; warm the connection.
   document.getElementById('textCommandInput')?.addEventListener('focus', event => { if (event.target.dataset.localPrefill !== 'true') warmProviderConnection(); });
   document.getElementById('endOfSpeechSelect')?.addEventListener('change', scheduleSaveAppSettings);
+  const manualToggle = document.getElementById('manualTalkToggle');
+  const updateActivation = () => {
+    if (!manualToggle || !window.OlangaAudioInput?.snapshot) return;
+    const manual = window.OlangaAudioInput.snapshot().talkOnDemand === true;
+    manualToggle.checked = manual;
+    document.getElementById('wakeWordSettings')?.classList.toggle('hidden', manual);
+    document.getElementById('manualWakeNote')?.classList.toggle('hidden', !manual);
+    const bargeIn = document.getElementById('bargeInToggle');
+    if (bargeIn) {
+      bargeIn.disabled = manual;
+      bargeIn.closest?.('.rotation-toggle-row')?.classList.toggle('hidden', manual);
+    }
+    if (typeof renderTalkButton === 'function') renderTalkButton();
+  };
+  updateActivation();
+  manualToggle?.addEventListener('change', () => {
+    try { window.OlangaAudioInput.setTalkOnDemand(manualToggle.checked); }
+    catch (error) { showError(error.message); }
+    updateActivation();
+  });
+  if (typeof bindTalkButton === 'function') bindTalkButton(document.getElementById('manualTalkBtn'));
   const pushToTalkSelect = document.getElementById('pushToTalkSelect');
   if (pushToTalkSelect) {
     pushToTalkSelect.replaceChildren(...OlangaShortcuts.PUSH_TO_TALK.map(({ value, label }) => Object.assign(document.createElement('option'), { value, textContent: label })));
@@ -962,7 +1040,7 @@ async function init() {
   }
   window.electronAPI?.onPushToTalk?.(() => handlePushToTalk());
 
-  nvidiaApiKey = nvidiaKey || nvidiaApiKey;
+  setActiveNvidiaKey(nvidiaKey || nvidiaApiKey);
   if (nvidiaSettingsKeyInput) {
     nvidiaSettingsKeyInput.value = nvidiaApiKey;
   }
@@ -990,6 +1068,8 @@ async function init() {
     apiKey = apiKeys[0];
   }
 
+  const committedEnter = event => event.key === 'Enter' && !event.isComposing && !event.repeat;
+
   // Tasks bindings
   const tasksClearBtn = document.getElementById('tasksClearBtn');
   const taskInput = document.getElementById('taskInput');
@@ -1012,7 +1092,7 @@ async function init() {
 
   if (taskInput) {
     taskInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') handleManualAddTask();
+      if (committedEnter(e)) handleManualAddTask();
     });
   }
 
@@ -1029,13 +1109,25 @@ async function init() {
     timersClearBtn.addEventListener('click', clearAllTimers);
   }
 
-  const handleManualAddTimer = () => {
-    const raw = timerInput.value.trim();
-    if (!raw) return;
-    const seconds = parseTimerInput(raw);
-    if (seconds > 0) {
-      if (createTimer(seconds).ok) timerInput.value = '';
+  const timerStatus = document.getElementById('timerInputStatus');
+  const showTimerError = message => {
+    if (message) timerInput.setAttribute('aria-invalid', 'true');
+    else timerInput.removeAttribute('aria-invalid');
+    if (timerStatus) {
+      timerStatus.hidden = !message;
+      timerStatus.textContent = message;
     }
+  };
+  const handleManualAddTimer = () => {
+    const seconds = parseTimerInput(timerInput.value);
+    if (!(seconds > 0)) {
+      showTimerError('Use a duration like 30s, 5m or 1h 30m.');
+      timerInput.focus();
+      return;
+    }
+    const timer = createTimer(seconds);
+    showTimerError(timer.ok ? '' : timer.message);
+    if (timer.ok) timerInput.value = '';
   };
 
   if (addTimerBtn) {
@@ -1043,8 +1135,11 @@ async function init() {
   }
 
   if (timerInput) {
+    timerInput.addEventListener('input', () => {
+      if (timerInput.hasAttribute('aria-invalid')) showTimerError('');
+    });
     timerInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') handleManualAddTimer();
+      if (committedEnter(e)) handleManualAddTimer();
     });
   }
 
@@ -1066,7 +1161,7 @@ async function init() {
 
   if (textCommandInput) {
     textCommandInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') handleTextCommand();
+      if (committedEnter(e)) handleTextCommand();
     });
   }
 

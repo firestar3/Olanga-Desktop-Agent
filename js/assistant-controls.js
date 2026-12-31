@@ -88,7 +88,8 @@ function decorateAssistantSnapshot(snapshot) {
   if (!snapshot) return null;
   const request = assistantCurrentRequest?.turnId === snapshot.id ? assistantCurrentRequest : null;
   const record = request || (lastAssistantResult?.turnId === snapshot.id ? lastAssistantResult : null);
-  return { ...snapshot, resultText: record?.resultText || '', canRepeatResult: !!snapshot.outcome && !!record?.resultText,
+  return { ...snapshot, ...(request?.missedSpeech ? { missedSpeech: request.missedSpeech } : {}),
+    ...(request?.quietId ? { quietId: request.quietId } : {}), ...(request?.reviewRequired ? { reviewRequired: true } : {}), resultText: record?.resultText || '', canRepeatResult: !!snapshot.outcome && !!record?.resultText,
     canReviewUnfinished: !!snapshot.outcome && !!record?.steps?.some(step => ['failed', 'skipped'].includes(step.state)) && Date.now() - (record.finishedAt || record.startedAt || 0) < 5 * 60000 };
 }
 
@@ -99,7 +100,7 @@ function recordAssistantResult(request, text) {
 function retainAssistantResult(request) {
   if (!request?.resultText || request.repeatingResult || request.forgettingMemory || request.memoryInvalidated) return;
   const memoryIds = [...(request.contextMemoryIds || [])], used = new Set(memoryIds);
-  const memoryFacts = (assistantMemoryState().facts || []).filter(item => used.has(item.id)).map(({ id, text }) => ({ id, text }));
+  const memoryFacts = !used.size ? [] : (assistantMemoryState().facts || []).filter(item => used.has(item.id)).map(({ id, text }) => ({ id, text }));
   lastAssistantResult = { turnId: request.turnId, resultText: request.resultText, steps: (request.steps || []).map(step => ({ ...step })), memoryIds, memoryFacts, startedAt: request.startedAt, finishedAt: Date.now() };
   window.OlangaMemoryView?.used(memoryFacts);
 }
@@ -167,7 +168,9 @@ async function handleAssistantControl(goal, request) {
         message = names.length ? 'Your routines are ' + names.join(', ') + '. Say run routine followed by its name.' : 'You have no saved routines yet. Say create a routine to open the editor.'; break;
       }
       case 'routine-run': {
-        const review = await window.reviewOlangaRoutine(command.name, request); request.awaitingInput = true;
+        const review = await window.reviewOlangaRoutine(command.name, request, { directRequest: true });
+        if (review?.finished) return true;
+        request.awaitingInput = true;
         message = review?.message || 'Review the routine, then say run selected steps or cancel.'; followUp = true; break;
       }
       case 'learning-off': case 'learning-on':

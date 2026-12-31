@@ -1,3 +1,50 @@
+# Olanga 1.7.0 speech checks, December 31, 2026
+
+These tests used generated English speech and local models on Windows. The comparison used the same app code with two versions of the speech worker. The baseline used the earlier decoder. The candidate used the new matrix and search routines. These numbers describe those tests only. They do not compare two published installers.
+
+Separate checks compared 185,600 search cases and 1,815 matrix calculations against the earlier implementation. All matched. Feeding the workers identical audio packets from 16 clips also produced matching results for all 1,336 partial and final events. We used this last check for correctness only because background CPU load differed between runs.
+
+## Listening on a busy computer
+
+| Test | Earlier decoder | 1.7.0 decoder |
+| --- | ---: | ---: |
+| Median time to first wake match, 16 paired worker replays | 2,643 ms | 980 ms |
+| 95th percentile time to first wake match | 4,106 ms | 1,960 ms |
+| CPU time across the 16 worker replays | 36.7 s | 20.9 s |
+| Wake matches | 16 of 16 | 16 of 16 |
+
+A Windows job limited the test processes to 42% of one logical processor. Each pair received the same audio packets on the same schedule, with alternating run order. Timing starts at the source audio onset and ends at the first matching wake result. The decoder and audio input were local. Microphone hardware, cloud latency, command execution and spoken replies fall outside the measurement.
+
+The full Windows app also received 32 paired clips through a virtual microphone with fan or laptop noise. A second Windows job limited the entire test app to 90% of one logical processor. Measured from delivery of the packet containing speech onset until the listening state, the median was 934 ms with the earlier decoder and 769 ms with the new one. The 95th percentiles were 1,281 ms and 1,063 ms. The earlier decoder woke on 32 clips and the new one on 32. Both transcribed 28 of those 32 clips exactly. Median time from the app closing the recording to the decoder returning the raw transcript fell from 160 to 42 ms. That interval excludes the silence timeout and the time to display the review.
+
+With no CPU limit, the same Windows measurement recorded 905 ms and 804 ms median wake times. Each version woke on all 32 clips and transcribed 28 exactly. Background load varied across those runs.
+
+## Dictation and commands
+
+A separate trial mixed 16 other phrases with typing and a fan at two noise levels. It compared two development builds, including changes to speech capture. Both detected all 32 wake phrases and preserved all eight uses of “not” or “never.” On the 21 pairs where both runs saw at least 90% total CPU usage, median wake time from the source audio onset was 640 ms for the earlier build and 590 ms for the candidate.
+
+General dictation is experimental. The earlier build matched 18 of the 32 transcripts word for word. The candidate matched 17. Word error rates were 9.8% and 11.1% respectively. One trial picked up an extra opening word. A spoken “Spotify” could also sound like “place for TV” to the general model. These are small, synthetic test sets with two Windows voices. Real voices and microphones can give different results.
+
+In **On-device commands**, we replayed eight of those phrases at both noise levels. Olanga woke on all 16 clips. It identified the right actions for all eight requests. These covered playing Spotify and setting Windows volume to 75%, opening the Warriors box score in Chrome, checking a kitchen timer, and opening Calculator with a ten-minute timer. In the other eight clips, the speaker asked Olanga to avoid an action. All eight transcripts kept “not” or “never” and none produced an action, though two phrases had other wording errors at both noise levels. The test cancelled each review before any command could run on the desktop.
+
+Use **On-device commands** for app controls. Use **On-device dictation** to review or copy a draft. Check negations, names, times and amounts before sending a request.
+
+## Run the local checks
+
+On Windows, use a clean checkout with the dependencies from `npm ci`.
+
+```powershell
+npm run check
+npm test
+npm run smoke:voice:lifecycle
+npm run smoke:audio-setup
+npm run smoke:offline
+```
+
+The last check uses Windows speech synthesis and the bundled model. Its results depend on the installed voices. The timed replays above were separate engineering tests. The commands here cover regression checks and do not recreate that CPU limit or its timing figures.
+
+---
+
 # Unreleased routine draft fix — October 27, 2026
 
 Asking to show or open routines now opens the collection without resetting an unfinished routine draft. Previously those navigation phrases entered the create-editor path, clearing the name, commands and edited routine identity. Explicit requests to create a routine or open its editor retain their existing behavior.

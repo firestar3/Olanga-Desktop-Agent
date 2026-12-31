@@ -1,12 +1,154 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createStore, KEY, statistics, executeRun } = require('../../shared/productivity');
+const { createStore, KEY, statistics, executeRun, compileRoutine, formatStep, directRunEligible } = require('../../shared/productivity');
 const { parse } = require('../../shared/fast-intents');
 function fixture(raw) {
   const data = new Map(raw === undefined ? [] : [[KEY, raw]]);
   const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
   return { data, storage, store: createStore(storage) };
 }
+test('fast memory reads return isolated rows including learning metadata and saved names', () => {
+  const { store } = fixture();
+  store.preference('memoryEnabled', true);
+  store.remember('aliases', 'drafts', 'Notepad');
+  store.remember('playlists', 'calm', 'Morning piano');
+  store.learnFromUserText('I live in Fremont.');
+  const original = store.snapshot();
+  const memory = store.memorySnapshot(), options = store.options();
+  assert.equal(memory.facts.length, 1);
+  assert.deepEqual(memory.facts, original.facts);
+  memory.facts[0].text = 'I live in Seattle.';
+  memory.facts[0].slot = 'name';
+  memory.facts.length = 0;
+  options.aliases[0].target = 'Firefox';
+  options.playlists[0].alias = 'edited';
+  options.playlists.push({ alias: 'x', target: 'x' });
+  assert.deepEqual(store.snapshot(), original);
+  store.clearMemory();
+  assert.deepEqual(store.options(), {});
+  store.deleteFact(original.facts[0].id);
+  assert.deepEqual(store.memorySnapshot().facts, []);
+});
+
+test('routine plans keep explicit Spotify scope through skipped selections and restart', async () => {
+  const { store, storage } = fixture();
+  const lines = ['Pause', 'Play Spotify and set volume to 75 percent', 'Check the volume'];
+  const routine = store.saveRoutine({ name: 'Music', lines }, parse);
+  const actions = compileRoutine(lines, parse, {});
+  assert.equal(actions.length, 4);
+  assert.deepEqual(actions.map(step => !!step.spotifyOnly), [false, true, false, false]);
+  assert.match(formatStep(actions[1]), /Spotify/);
+  const run = store.createRun(routine, actions, [1, 2, 3]);
+  const reopened = createStore(storage);
+  assert.deepEqual(reopened.snapshot().runs[0].steps, run.steps);
+  const dispatches = [];
+  await executeRun(reopened, run.id, [2, 1], {
+    dispatch: async (command, position) => {
+      dispatches.push([position, command]);
+      return { results: [{ ok: true }] };
+    }
+  });
+  assert.deepEqual(dispatches, [[0, '[MEDIA_PLAY]'], [1, '[VOLUME_SET: 75]']]);
+});
+
+test('only a pending duration or volume can change before dispatch, with durable cancellation', async () => {
+  const { store, storage } = fixture();
+  const original = ['[SET_TIMER: 60, Tea]', '[VOLUME_SET: 40]', '[SET_TIMER: 900, Focus]'];
+  const run = store.createRun({ name: 'Queue' }, original.map(command => ({ command })));
+  const dispatched = [];
+  const edits = [{ command: '[SET_TIMER: 120, Tea]' }, { command: '[VOLUME_SET: 24]' }, { state: 'cancelled' }];
+  const outcome = await executeRun(store, run.id, [0, 1, 2], {
+    pendingStep: index => edits[index],
+    dispatch: async (command, index) => {
+      const checkpoint = createStore(storage).snapshot().runs[0].steps[index];
+      assert.deepEqual(checkpoint, { command, state: 'uncertain' });
+      dispatched.push(command);
+      return { results: [{ ok: true }] };
+    }
+  });
+  assert.equal(outcome.state, 'completed');
+  assert.deepEqual(dispatched, [edits[0].command, edits[1].command]);
+  const saved = createStore(storage).snapshot().runs[0].steps;
+  assert.deepEqual(saved.map(step => step.state), ['completed', 'completed', 'skipped']);
+  assert.deepEqual(saved.map(step => step.command), [...dispatched, original[2]]);
+  await assert.rejects(executeRun(store, run.id, [2], { dispatch: assert.fail }), /Review/);
+  for (const change of ['[OPEN_APP: Chrome]', '[SET_TIMER: 120, Not Tea]', '[SET_TIMER: 0, Tea]', '[VOLUME_SET: 101]']) {
+    const initial = change.startsWith('[VOLUME_') ? original[1] : original[0];
+    const next = store.createRun({ name: 'Protected' }, [{ command: initial }]);
+    const result = await executeRun(store, next.id, [0], {
+      pendingStep: () => ({ command: change }),
+      dispatch: () => dispatched.push(change)
+    });
+    assert.equal(result.state, 'failed');
+    assert.match(result.messages[0], /correction no longer matches/);
+    assert.equal(dispatched.length, 2);
+  }
+});
+
+test('a saved multi-action line uses the same twelve-step review limit during backup and restore', () => {
+  const { store } = fixture();
+  const line = 'Open Chrome and Notepad side by side, set a 25-minute timer called Focus, then add Review the draft to my tasks';
+  store.saveRoutine({ name: 'Study', lines: [line, line] }, parse);
+  assert.equal(compileRoutine([line, line], parse, {}).length, 12);
+  assert.throws(() => store.saveRoutine({ name: 'Too many', lines: [line, line, 'pause'] }, parse), /12 actions/);
+  const restored = fixture().store;
+  const preview = restored.previewImport(JSON.stringify(store.exportPersonal()), parse);
+  restored.importPersonal(preview.token, parse);
+  assert.equal(restored.snapshot().routines[0].name, 'Study');
+});
+
+test('direct runs are local, opt-in and revoked by save, deletion or a Workspace restore', async () => {
+  const { store, storage } = fixture();
+  const routine = store.saveRoutine({ name: 'Study', lines: ['Open Chrome and Notepad side by side', 'Play Spotify', 'Set a five minute timer'] }, parse);
+  const actions = compileRoutine(routine.lines, parse, {});
+  assert.equal(await store.directRunSteps(routine, parse), null);
+  await assert.rejects(store.allowDirectRun(routine, actions.slice(1), parse), /Review/);
+  await store.allowDirectRun(routine, actions, parse);
+  assert.deepEqual(await store.directRunSteps(routine, parse), actions);
+  const reopened = createStore(storage);
+  assert.deepEqual(await reopened.directRunSteps(routine, parse), actions);
+  const backup = JSON.stringify(reopened.exportPersonal());
+  assert.doesNotMatch(backup, /directRuns|digest|spotifyOnly/);
+  reopened.importPersonal(reopened.previewImport(backup, parse).token, parse);
+  assert.equal(await reopened.directRunSteps(routine, parse), null);
+  await reopened.allowDirectRun(routine, actions, parse);
+  reopened.saveRoutine(routine, parse);
+  assert.equal(await reopened.directRunSteps(routine, parse), null);
+  await reopened.allowDirectRun(routine, actions, parse);
+  reopened.deleteRoutine(routine.id);
+  assert.deepEqual(reopened.snapshot().directRuns, []);
+});
+
+test('direct permission binds resolved command targets and never accepts ambiguous names or stale choices', async () => {
+  const { store } = fixture();
+  store.preference('memoryEnabled', true);
+  store.remember('aliases', 'work browser', 'Chrome');
+  const routine = store.saveRoutine({ name: 'Prepare', lines: ['Open work browser'] }, parse);
+  const steps = compileRoutine(routine.lines, parse, store.options());
+  await store.allowDirectRun(routine, steps, parse);
+  const pending = store.directRunSteps(routine, parse);
+  store.requireRoutineReview(routine.id);
+  assert.equal(await pending, null);
+  await store.allowDirectRun(routine, steps, parse);
+  store.remember('aliases', 'work browser', 'Firefox');
+  assert.equal(await store.directRunSteps(routine, parse), null);
+  await assert.rejects(store.allowDirectRun(routine, steps, parse), /Review/);
+  store.saveRoutine({ name: 'PREPARE', lines: ['Open Chrome'] }, parse);
+  assert.deepEqual(store.snapshot().directRuns, []);
+  await assert.rejects(store.allowDirectRun(routine, steps, parse), /Review/);
+});
+
+test('destructive, conversational and ambiguous commands always require a routine review', async () => {
+  const { store } = fixture();
+  for (const command of ['[CLOSE_APP: Chrome]', '[FORGET: me]', '[CLEAR_ALL_TIMERS]', '[MEDIA_PLAY]', '[UNMUTE_MIC]',
+    '[REMOVE_TASK: Inbox]', '[BROWSER_SEARCH: google, chrome, test]', '[VOLUME_UP]', '[VOLUME_SET: 120]', '[OPEN_APP: Chrome][UNMUTE_MIC]']) {
+    assert.equal(directRunEligible([{ command }]), false, command);
+  }
+  const unsafe = store.saveRoutine({ name: 'Cleanup', lines: ['Open Notepad', 'Cancel all timers'] }, parse);
+  const steps = compileRoutine(unsafe.lines, parse, {});
+  await assert.rejects(store.allowDirectRun(unsafe, steps, parse), /Review/);
+  assert.equal(await store.directRunSteps(unsafe, parse), null);
+});
 
 test('memory is explicit, editable, removable, and cannot change actions while disabled', () => {
   const { store, storage } = fixture();
@@ -94,6 +236,59 @@ test('corrupt records cannot break startup or create runnable malformed commands
   assert.equal(store.snapshot().runs.length, 0);
   assert.equal(store.snapshot().routines.length, 0);
   assert.match(data.get(KEY), /SHELL/, 'Loading does not silently rewrite corrupt storage');
+});
+
+test('live statistics flush with receipts or completion, even when activity saving is off', () => {
+  for (const persist of [true, false]) {
+    const { store, storage, data } = fixture();
+    store.preference('diagnostics', true);
+    store.preference('saveActivity', persist);
+    const entry = store.begin();
+    store.plan(entry, ['OPEN_APP']);
+    const before = data.get(KEY);
+    store.timing('ack-dispatch', 5);
+    assert.equal(data.get(KEY), before);
+    assert.equal(store.timingStatistics()[0].count, 1);
+    const step = store.step(entry, 'OPEN_APP');
+    const working = JSON.parse(data.get(KEY));
+    if (persist) {
+      assert.equal(working.activity.at(-1).steps[0].state, 'working');
+      assert.equal(working.timings[0].ms, 5);
+    } else assert.deepEqual(working.activity, []);
+    store.receipt(entry, step, 'unverified', 'Sensitive window name');
+    store.timing('execution', 35);
+    store.finish(entry, 'unverified');
+    const saved = createStore(storage).snapshot();
+    assert.deepEqual(saved.timings.map(row => row.ms), [5, 35]);
+    assert.equal(saved.activity.length, persist ? 1 : 0);
+    if (persist) assert.equal(saved.activity[0].steps[0].state, 'unverified');
+    assert.equal(data.get(KEY).includes('Sensitive window name'), false);
+  }
+});
+
+test('activity serialization preserves edits, nested symbols, and removal across cached writes', () => {
+  const { store, storage, data } = fixture();
+  const fact = store.rememberFact('My favorite quote is “Hello, {world}”.');
+  store.preference('diagnostics', true);
+  store.preference('saveActivity', true);
+  const one = store.begin(), two = store.begin();
+  store.plan(two, ['OPEN_APP']);
+  store.receipt(one, store.step(one, 'VOLUME_SET'), 'completed', 'Do not persist this receipt');
+  store.finish(one, 'completed');
+  assert.equal(createStore(storage).snapshot().facts[0].text, fact.text);
+  store.deleteFact(fact.id);
+  store.remember('aliases', 'a "name"', 'Notepad');
+  store.step(two, 'OPEN_APP');
+  store.timing('execution', 10);
+  store.preference('diagnostics', false);
+  store.finish(two, 'cancelled');
+  const saved = createStore(storage).snapshot();
+  assert.equal(saved.aliases[0].alias, 'a "name"');
+  assert.deepEqual(saved.timings, []);
+  assert.deepEqual(saved.activity.map(entry => entry.state), ['completed', 'cancelled']);
+  assert.equal(saved.activity[1].steps[0].state, 'uncertain');
+  assert.deepEqual(saved.facts, []);
+  assert.doesNotMatch(data.get(KEY), /persist this receipt|favorite quote/);
 });
 
 test('performance collection is opt-in, bounded, and removed when disabled', () => {
@@ -431,6 +626,39 @@ test('a failed dispatched routine action retains uncertainty for its next review
 });
 
 
+test('activity updates expose one isolated receipt and report evictions without leaking private details', () => {
+  const { store, storage } = fixture();
+  const changes = [];
+  store.preference('saveActivity', true);
+  store.subscribe(change => { changes.push(change); });
+  const first = store.begin();
+  const step = store.step(first, 'ADD_TASK');
+  store.receipt(first, step, 'completed', 'Private task');
+  store.finish(first, 'completed');
+  assert.equal(changes.length, 4);
+  assert.ok(changes.every(change => Object.isFrozen(change) && change.section === 'activity' && change.id === first));
+  assert.ok(!JSON.stringify(changes).includes('Private task'));
+  const entry = store.activityEntry(first);
+  entry.steps[0].details = 'Mutated';
+  assert.equal(store.activityEntry(first).steps[0].details, 'Private task');
+  assert.ok(!storage.getItem(KEY).includes('Private task'));
+  for (let i = 0; i < 40; i++) store.begin();
+  assert.equal(changes.at(-1).evicted, first);
+  assert.equal(store.activityEntry(first), null);
+  assert.equal(store.snapshot().activity.length, 40);
+  store.preference('diagnostics', true);
+  store.timing('execution', 4);
+  assert.deepEqual(changes.at(-1), { section: 'timings' });
+  store.clearActivity();
+  assert.equal(changes.at(-1), undefined);
+});
+
+test('duplicate receipt IDs in saved data cannot map two rows to the same action', () => {
+  const entry = { id: 'dup', at: 1000, state: 'completed', steps: [] };
+  const { store } = fixture(JSON.stringify({ version: 1, saveActivity: true, activity: [entry, { ...entry, state: 'failed' }] }));
+  assert.deepEqual(store.snapshot().activity.map(item => item.id), ['dup']);
+});
+
 test('session-only activity performs no persistence writes while every live transition remains observable', () => {
   const { store, storage } = fixture(); let writes = 0, notifications = 0;
   const original = storage.setItem; storage.setItem = (...args) => { writes++; original(...args); };
@@ -475,4 +703,27 @@ test('activity summaries expose only the latest status and relevant operation wi
   summary.state = 'completed'; assert.equal(store.activitySummary().state, 'failed');
   assert.equal(JSON.stringify(summary).includes('Private'), false);
   store.clearActivity(); assert.equal(store.activitySummary(), null);
+});
+
+test('the Home summary names the source of a partial result, even when the last step succeeded', () => {
+  for (const [operation, result, next] of [['OPEN_BOX_SCORE', 'unverified', 'SET_TIMER'], ['MEDIA_PLAY', 'failed', 'VOLUME_SET']]) {
+    const { store } = fixture(), id = store.begin();
+    store.plan(id, [operation, next]);
+    store.receipt(id, store.step(id, operation), result);
+    const second = store.step(id, next);
+    assert.deepEqual(store.activitySummary(), { id, state: 'working', operation: next });
+    store.receipt(id, second, 'completed');
+    store.finish(id, 'completed');
+    assert.deepEqual(store.activitySummary(), { id, state: result, operation });
+    assert.equal(store.activityEntry(id).steps[1].state, 'completed');
+  }
+});
+
+test('a turn-level cancellation or error cannot relabel an already completed action', () => {
+  for (const state of ['cancelled', 'failed', 'awaiting-input', 'interrupted']) {
+    const { store } = fixture(), id = store.begin();
+    store.receipt(id, store.step(id, 'SET_TIMER'), 'completed');
+    store.finish(id, state);
+    assert.deepEqual(store.activitySummary(), { id, state, operation: null });
+  }
 });

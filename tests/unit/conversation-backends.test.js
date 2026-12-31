@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createConversationBackends, localEndpoint } = require('../../desktop/conversation-backends');
+const { createConversationBackends, localEndpoint, validPCM } = require('../../desktop/conversation-backends');
 function socketFixture() {
   const sockets = [], events = [];
   class Socket {
@@ -40,6 +40,23 @@ test('local cancellation and oversized or tool replies fail without leaking serv
     await assert.rejects(broken.localReply(input), error => !error.message.includes('secret'));
   }
 });
+test('Live accepts only canonical, bounded base64 with complete 16-bit samples', () => {
+  for (const n of [0, 1, 2, 3, 4, 6, 8, 17, 256, 32768, 32770, 524288, 524290]) {
+    const value = Buffer.alloc(n, 255).toString('base64');
+    for (const max of [32768, 524288]) assert.equal(validPCM(value, max), n > 0 && n % 2 === 0 && n <= max, n + '/' + max);
+  }
+  for (const text of ['A===', 'A=A=', '=AAA', 'AAAAAA=A', 'AAA', 'AAA=\n', 'AA A=', 'AA-_', '➡➡➡=', 'ＡAA=', null, {}]) {
+    assert.equal(validPCM(text, 524288), false, String(text));
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (const ch of alphabet) {
+    for (const text of ['AA' + ch + '=', 'AAAAA' + ch + '==']) {
+      const normalized = Buffer.from(text, 'base64').toString('base64');
+      assert.equal(validPCM(text, 16), normalized === text, text);
+    }
+  }
+});
+
 test('Live sends setup only after explicit start, waits for ready, and has no tools', async () => {
   const fixture = socketFixture(); assert.equal(fixture.sockets.length, 0);
   const { socket, sessionId } = await open(fixture);
@@ -88,6 +105,140 @@ test('optional local speech validates loopback, sends no credentials, and return
   const broken = createConversationBackends({ fetchImpl: async () => new Response('<html>private server error</html>') });
   await assert.rejects(broken.synthesizeLocal({ url: 'http://127.0.0.1', model: 'speech', voice: 'test', text: 'Hello', requestId: 'bad' }), /Local speech failed/);
 });
+// Exercise transports which ignore AbortSignal, including a never-settling
+// cancel operation. The fallback bounds only the test's failure case.
+async function within(promise, ms = 800) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Test operation stayed blocked')), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+function localRequest(service, mode, requestId = 'wait') {
+  const common = { url: 'http://127.0.0.1', model: 'test', requestId };
+  return mode === 'chat'
+    ? service.localReply({ ...common, messages: [{ role: 'user', content: 'Hello' }] })
+    : service.synthesizeLocal({ ...common, voice: 'fixture', text: 'Testing' });
+}
+
+function goodResponse(mode) {
+  const wav = Buffer.alloc(48);
+  wav.write('RIFF');
+  wav.write('WAVE', 8);
+  return new Response(mode === 'chat' ? JSON.stringify({ choices: [{ message: { content: 'Ready' } }] }) : wav);
+}
+
+test('byte limits hold across fragmented local speech and UTF-8 conversation responses', async () => {
+  for (const mode of ['chat', 'speech']) {
+    const payload = mode === 'speech' ? Buffer.alloc(70) :
+      Buffer.from(JSON.stringify({ choices: [{ message: { content: 'Ready 🎧' } }] }));
+    if (mode === 'speech') { payload.write('RIFF'); payload.write('WAVE', 8); }
+    const framed = Buffer.concat([Buffer.of(9, 8), payload, Buffer.of(7)]);
+    const limit = mode === 'speech' ? 10485760 : 262144;
+    for (const size of [1, 23, payload.length, limit + 1]) {
+      let closed = 0, offset = 0;
+      const reader = {
+        async read() {
+          if (size > limit) {
+            if (offset++) return { value: Uint8Array.of(1) };
+            return { value: new Uint8Array(limit) };
+          }
+          if (offset >= payload.length) return { done: true };
+          const value = framed.subarray(2 + offset, 2 + Math.min(offset + size, payload.length));
+          offset += size;
+          return { value };
+        },
+        cancel() { closed++; return Promise.reject(new Error('Cleanup failed')); }
+      };
+      const service = createConversationBackends({ fetchImpl: async () => ({ ok: true, body: { getReader: () => reader } }) });
+      const pending = within(localRequest(service, mode));
+      if (size > limit) await assert.rejects(pending, /Local (conversation|speech) failed/);
+      else if (mode === 'speech') assert.equal((await pending).audioBase64, payload.toString('base64'));
+      else assert.equal((await pending).text, 'Ready 🎧');
+      assert.equal(closed, 1);
+      service.dispose();
+    }
+  }
+});
+
+test('Stop releases a stalled local reader and its request ID without waiting for cleanup', async () => {
+  for (const mode of ['chat', 'speech']) {
+    let count = 0, cancelled = 0, enter, late;
+    const started = new Promise(resolve => { enter = resolve; });
+    const reader = {
+      read() { enter(); return new Promise(resolve => { late = resolve; }); },
+      cancel() { cancelled++; return new Promise(() => {}); }
+    };
+    const service = createConversationBackends({ localTimeoutMs: 5000, fetchImpl: async () =>
+      count++ ? goodResponse(mode) : { ok: true, body: { getReader: () => reader } } });
+    try {
+      const first = localRequest(service, mode);
+      await within(started);
+      service.cancelLocal('wait');
+      await assert.rejects(within(first), /cancelled/);
+      assert.equal(cancelled, 1);
+      const next = localRequest(service, mode);
+      late({ value: Uint8Array.of(1), done: false });
+      assert.equal((await within(next)).ok, true);
+    } finally { service.dispose(); }
+  }
+});
+
+test('local deadlines cover a stalled fetch and close responses that arrive after cancellation', async () => {
+  for (const mode of ['chat', 'speech']) {
+    let late, closed = 0;
+    const service = createConversationBackends({
+      localTimeoutMs: 15, fetchImpl: () => new Promise(resolve => { late = resolve; })
+    });
+    try {
+      await assert.rejects(within(localRequest(service, mode)), /timed out/);
+      late({ ok: true, body: { cancel() { closed++; return Promise.reject(new Error('late')); } } });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(closed, 1);
+    } finally { service.dispose(); }
+  }
+});
+
+test('local replies reject oversize and failed responses without waiting on the body', async () => {
+  for (const mode of ['chat', 'speech']) for (const failure of ['status', 'size']) {
+    let closed = 0, reads = 0;
+    const service = createConversationBackends({ fetchImpl: async () => ({
+      ok: failure !== 'status',
+      headers: new Headers({ 'content-length': '12000000' }),
+      body: {
+        cancel() { closed++; return new Promise(() => {}); },
+        getReader() { reads++; throw new Error('Body should not be consumed'); }
+      }
+    }) });
+    await assert.rejects(within(localRequest(service, mode)), /Local (conversation|speech) failed/);
+    assert.equal(reads, 0);
+    assert.equal(closed, 1);
+    service.dispose();
+  }
+});
+
+test('Live setup cancellation and the handshake deadline include a blocked credential read', async () => {
+  for (const exit of ['stop', 'deadline', 'dispose']) {
+    let release, sockets = 0;
+    const service = createConversationBackends({
+      getGeminiKey: () => new Promise(resolve => { release = resolve; }),
+      setupTimeoutMs: exit === 'deadline' ? 15 : 5000,
+      WebSocketImpl: class { constructor() { sockets++; } }
+    });
+    try {
+      const pending = service.startLive({ model: 'gemini-3.8-live' });
+      if (exit === 'stop') service.stopLive();
+      else if (exit === 'dispose') service.dispose();
+      await assert.rejects(within(pending), exit === 'deadline' ? /connect in time/ : /cancelled/);
+      release('fixture');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(sockets, 0);
+    } finally { service.dispose(); }
+  }
+});
+
 test('cancelAll stops work while allowing a later explicit request', async () => {
   const fixture = socketFixture(); const first = await open(fixture); fixture.service.cancelAll(); assert.equal(first.socket.closed, true);
   const pending = fixture.service.startLive({ model: 'gemini-3.8-live' }); await Promise.resolve();

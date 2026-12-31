@@ -15,6 +15,12 @@ function harness(store = new Map(), start = 100000) {
   }
   const context = vm.createContext({
     Date: Clock, console: { log() {}, error() {}, warn() {} },
+    mainScreen: { classList: { contains: () => false } },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe() { listeners.set('home', this.callback); }
+      disconnect() { listeners.delete('home'); }
+    },
     OlangaTimerOverlay: require('../../shared/timer-overlay'), timerOverlayEnabled: false, window: {
       addEventListener(name, fn) { listeners.set(name, fn); },
       electronAPI: {
@@ -41,6 +47,207 @@ function harness(store = new Map(), start = 100000) {
     }
   };
 }
+
+test('consecutive timers advance at the first deadline, refresh the card and ring only at the final deadline', () => {
+  const fx = harness(), notices = [];
+  const { context: c, overlaySnapshots } = fx;
+  c.window.electronAPI.notify = notice => notices.push(notice);
+  c.timerOverlayEnabled = true;
+  const first = c.createTimer(10, 'Focus', { seconds: 5, label: 'Break' });
+  assert.match(first.message, /10 seconds, then Break for 5 seconds/);
+  assert.match(c.changeCountdown({ change: 'check' }).message, /Then Break/);
+  assert.equal(fx.timeouts.size, 1);
+  fx.advance(10000);
+  assert.equal(c.activeTimers.length, 1);
+  const next = c.activeTimers[0];
+  assert.notEqual(next.id, first.timerId);
+  assert.equal(next.label, 'Break');
+  assert.equal(next.endTime, 115000);
+  assert.equal(next.nextTimer, undefined);
+  assert.equal(next.ringing, false);
+  assert.equal(overlaySnapshots.at(-1).timers[0].label, 'Break');
+  assert.equal(fx.intervals.size, 0);
+  assert.equal(fx.alarms, 1);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].body, /Break has 5 seconds left/);
+  assert.equal(c.cancelTimer(first.timerId).ok, false);
+  fx.advance(5000);
+  assert.equal(next.ringing, true);
+  assert.equal(notices.length, 2);
+  assert.equal(fx.intervals.size, 1);
+  assert.equal(fx.timeouts.size, 0);
+  c.stopTimers();
+  assert.equal(c.activeTimers.length, 0);
+  assert.equal(fx.intervals.size, 0);
+});
+
+test('suspending or restarting across an interval never extends the second timer or repeats a missed chime', () => {
+  for (const restart of [false, true]) for (const elapsed of [12000, 16000]) {
+    let fx = harness();
+    fx.context.createTimer(10, 'Focus', { label: 'Break', seconds: 5 });
+    if (restart) {
+      fx = harness(fx.store, 100000 + elapsed);
+      fx.context.loadTimers();
+    } else fx.advance(elapsed);
+    const next = fx.context.activeTimers[0];
+    assert.equal(next.label, 'Break');
+    assert.equal(next.endTime, 115000);
+    assert.equal(next.ringing, elapsed >= 15000);
+    assert.equal(fx.alarms, restart && elapsed < 15000 ? 0 : 1);
+    assert.equal(fx.intervals.size, Number(elapsed >= 15000));
+    assert.equal(JSON.parse(fx.store.get('olanga_timers'))[0].nextTimer, undefined);
+  }
+});
+
+test('edits, paused import, resume and cancellation apply to one sequence, invalid metadata stays inert', () => {
+  const first = harness();
+  const c = first.context;
+  c.createTimer(15, 'Focus', { label: 'Break', seconds: 5 });
+  first.advance(2000);
+  c.changeCountdown({ change: 'pause' });
+  c.changeCountdown({ change: 'extend', seconds: 7 });
+  const imported = harness();
+  const d = imported.context;
+  d.window.OlangaTimersAdapter.replacePaused(c.window.OlangaTimersAdapter.portable());
+  imported.advance(60000);
+  assert.equal(imported.alarms, 0);
+  assert.equal(d.activeTimers[0].remainingMs, 20000);
+  assert.equal(d.activeTimers[0].nextTimer.seconds, 5);
+  d.changeCountdown({ change: 'resume' });
+  imported.advance(20000);
+  assert.equal(d.activeTimers[0].label, 'Break');
+  c.cancelTimer(c.activeTimers[0].id);
+  first.advance(60000);
+  assert.equal(first.alarms, 0);
+  assert.equal(c.activeTimers.length, 0);
+  assert.equal(c.createTimer(10, 'Focus', { label: 'Break', seconds: 0 }).ok, false);
+  first.store.set('olanga_timers', JSON.stringify([{ id: 'test', endTime: 200000, label: 'Tea',
+    nextTimer: { seconds: 300, label: 'Bad', command: 'open app' } }]));
+  c.loadTimers();
+  assert.equal(c.activeTimers[0].nextTimer, undefined);
+});
+
+test('pause, precise adjustment, restore and resume retain the same countdown and a single deadline', () => {
+  const first = harness();
+  const { context } = first;
+  context.timerOverlayEnabled = true;
+  const started = context.createTimer(90, 'Tea');
+  assert.equal(started.message, 'Tea set for 1 minute 30 seconds.');
+  first.advance(12789);
+  assert.equal(context.changeCountdown({ change: 'pause', target: 'Tea' }).ok, true);
+  assert.equal(context.activeTimers[0].remainingMs, 77211);
+  assert.equal(first.overlaySnapshots.at(-1).timers[0].paused, true);
+  assert.equal(first.timeouts.size, 0);
+  first.advance(200000);
+  assert.equal(first.alarms, 0);
+  assert.equal(context.changeCountdown({ change: 'pause' }).ok, true);
+  assert.equal(context.changeCountdown({ change: 'extend', seconds: 300 }).ok, true);
+  assert.equal(context.activeTimers[0].remainingMs, 377211);
+  assert.match(context.changeCountdown({ change: 'check' }).message, /paused with 6 minutes 18 seconds/);
+  const reopened = harness(first.store, 800000);
+  const c = reopened.context;
+  c.loadTimers();
+  assert.equal(c.activeTimers[0].id, started.timerId);
+  assert.equal(c.activeTimers[0].remainingMs, 377211);
+  assert.equal(reopened.timeouts.size, 0);
+  assert.equal(c.changeCountdown({ change: 'resume' }).ok, true);
+  assert.equal(c.changeCountdown({ change: 'shorten', seconds: 300 }).ok, true);
+  assert.equal(c.activeTimers[0].endTime, 877211);
+  assert.equal(c.activeTimers[0].paused, undefined);
+  reopened.advance(77210);
+  assert.equal(reopened.alarms, 0);
+  assert.equal(reopened.timeouts.size, 1);
+  reopened.advance(1);
+  assert.equal(reopened.alarms, 1);
+  assert.equal(c.changeCountdown({ change: 'pause' }).ok, false);
+  assert.equal(c.changeCountdown({ change: 'extend', seconds: 10 }).ok, true);
+  assert.equal(c.activeTimers[0].ringing, false);
+  assert.equal(reopened.intervals.size, 0);
+  reopened.advance(10000);
+  assert.equal(reopened.alarms, 2);
+});
+
+test('absolute countdown corrections preserve pause state and identity across reload', () => {
+  const app = harness();
+  const id = app.context.createTimer(600, 'Study').timerId;
+  app.advance(13000);
+  const changed = app.context.changeCountdown({ change: 'reset', seconds: 75, target: id });
+  assert.equal(changed.timerId, id);
+  assert.match(changed.message, /1 minute 15 seconds/);
+  app.context.changeCountdown({ change: 'pause', target: id });
+  app.advance(200000);
+  assert.equal(app.context.changeCountdown({ change: 'reset', seconds: 1200, target: id }).ok, true);
+  assert.equal(app.context.changeCountdown({ change: 'reset', seconds: 0, target: id }).ok, false);
+  const restored = harness(app.store, 800000);
+  restored.context.loadTimers();
+  assert.equal(restored.context.activeTimers.length, 1);
+  const [timer] = restored.context.activeTimers;
+  assert.equal(timer.id, id);
+  assert.equal(timer.label, 'Study');
+  assert.equal(timer.paused, true);
+  assert.equal(timer.remainingMs, 1200000);
+  assert.equal(restored.timeouts.size, 0);
+});
+
+test('countdown edits never touch alarms or reminders and roll back invalid or unsaved mutations', () => {
+  const app = harness(), { context, store } = app;
+  context.createReminder(120, 'Tea');
+  context.createAlarm('7:00 AM', 'Tea');
+  assert.equal(context.changeCountdown({ change: 'pause', target: 'Tea' }).ok, false);
+  context.createTimer(60, 'Tea');
+  const before = store.get('olanga_timers');
+  const original = context.activeTimers[2];
+  for (const operation of [{ change: 'extend', seconds: 86401 }, { change: 'shorten', seconds: 60 },
+    { change: 'shorten', seconds: -1 }, { change: 'clear' }, { change: 'pause', seconds: 1 }]) {
+    assert.equal(context.changeCountdown(operation).ok, false);
+  }
+  context.localStorage.setItem = () => { throw new Error('Quota'); };
+  for (const change of ['pause', 'extend', 'shorten']) {
+    const result = context.changeCountdown({ change, target: 'Tea', seconds: change === 'pause' ? 0 : 1 });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /unchanged/);
+    assert.equal(context.activeTimers[2], original);
+    assert.equal(context.activeTimers[2].paused, undefined);
+  }
+  assert.equal(store.get('olanga_timers'), before);
+  assert.equal(app.timeouts.size, 1);
+  app.advance(60000);
+  assert.equal(app.alarms, 1);
+});
+
+test('numbered timer choices keep their identity after a list change', () => {
+  const { context } = harness();
+  const first = context.createTimer(60, 'Focus').timerId;
+  const second = context.createTimer(120, 'Focus').timerId;
+  const response = context.changeCountdown({ change: 'pause', target: 'Focus' });
+  assert.equal(response.clarification, true);
+  assert.deepEqual([...response.candidateIds], [first, second]);
+  assert.equal(context.selectCountdown('Focus', response.candidateIds).length, 2);
+  context.cancelTimer(first);
+  context.createTimer(240, 'Work');
+  assert.equal(context.selectCountdown('first', response.candidateIds).length, 0);
+  assert.equal(context.selectCountdown('Work', response.candidateIds).length, 0);
+  assert.equal(context.selectCountdown('the second one', response.candidateIds)[0].id, second);
+});
+
+test('changing tabs stops hidden countdown work without delaying rings or restoring stale labels', () => {
+  const app = harness(), { context, listeners } = app;
+  const delay = () => [...app.timeouts.values()][0]?.delay;
+  context.createTimer(400, 'Cooking');
+  const label = { textContent: '' };
+  context.document.getElementById = () => ({ querySelector: () => label, classList: { add() {} } });
+  assert.equal(delay(), 1000);
+  context.mainScreen.classList.contains = name => name === 'hidden'; listeners.get('home')();
+  assert.equal(delay(), 60000);
+  app.advance(60000); assert.equal(label.textContent, '');
+  context.mainScreen.classList.contains = () => false; listeners.get('home')();
+  assert.equal(delay(), 1000); assert.equal(label.textContent, '05:40');
+  context.mainScreen.hidden = true; listeners.get('home')();
+  for (let i = 0; i < 5; i++) app.advance(60000);
+  assert.equal(delay(), 40000); assert.equal(label.textContent, '05:40');
+  app.advance(40000); assert.equal(label.textContent, '00:00'); assert.equal(app.alarms, 1);
+  listeners.get('beforeunload')(); assert.equal(listeners.has('home'), false);
+});
 
 test('timer overlay receives mutations without publishing ordinary countdown ticks', () => {
   const app = harness();
@@ -106,6 +313,36 @@ test('timer deadlines survive restart, ring when due, and stay dismissed after a
   final.context.loadTimers();
   assert.equal(final.context.activeTimers.length, 0);
   assert.equal(final.alarms, 0);
+});
+
+test('a simultaneous wake publishes one final card and a dismissal writes only once', () => {
+  for (const restored of [false, true]) {
+    const timers = Array.from({ length: 60 }, (_, i) => ({ id: 't' + i, label: 'Timer ' + i, endTime: 101000 }));
+    timers.push({ id: 'later', kind: 'reminder', label: 'Stretch', endTime: 400000 });
+    const app = harness(new Map([['olanga_timers', JSON.stringify(timers)]]), restored ? 102000 : 100000);
+    const notices = [];
+    app.context.timerOverlayEnabled = true;
+    app.context.window.electronAPI.notify = data => notices.push(data);
+    app.context.loadTimers();
+    if (!restored) {
+      app.overlaySnapshots.length = 0;
+      app.advance(2000);
+    }
+    assert.equal(app.overlaySnapshots.length, 1);
+    assert.equal(app.overlaySnapshots[0].timers.every(t => t.ringing), true);
+    assert.equal(notices.length, 60);
+    assert.equal(app.intervals.size, 1);
+    let writes = 0;
+    app.context.localStorage.setItem = (key, value) => { writes++; app.store.set(key, value); };
+    assert.equal(app.context.stopTimers().ok, true);
+    assert.equal(writes, 1);
+    assert.equal(app.overlaySnapshots.length, 2);
+    assert.deepEqual(JSON.parse(app.store.get('olanga_timers')), [timers.at(-1)]);
+    assert.equal(app.intervals.size, 0);
+    assert.equal(app.timeouts.size, 1);
+    app.advance(300000);
+    assert.equal(app.context.activeTimers[0].ringing, true);
+  }
 });
 
 test('overdue timers ring on reopening with one shared alarm and no duplicate intervals', () => {
@@ -404,6 +641,54 @@ test('restored reminders ring without speaking and a dismissed reminder never st
   assert.equal(live.context.stopTimers().ok, true);
   finishSpeech(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(live.alarms, 0);
+});
+
+test('clearing countdowns preserves reminders, alarms and their deadlines after reopening', () => {
+  const app = harness(new Map(), sixAm);
+  app.context.createTimer(5, 'Tea');
+  app.context.createTimer(600, 'Laundry');
+  app.context.createReminder(15, 'Tea');
+  app.context.createAlarm('6:01 AM', 'Alarm');
+  const cleared = app.context.clearAllTimers();
+  assert.equal(cleared.ok, true);
+  assert.match(cleared.message, /alarms and reminders are unchanged/i);
+  assert.equal(app.context.activeTimers.length, 2);
+  const reopened = harness(app.store, sixAm);
+  reopened.context.loadTimers();
+  assert.deepEqual(plain(reopened.context.activeTimers.map(item => item.kind)), ['reminder', 'alarm']);
+  reopened.advance(5000);
+  assert.equal(reopened.alarms, 0);
+  reopened.advance(10000);
+  assert.equal(reopened.context.activeTimers[0].ringing, true);
+  reopened.context.stopTimers('reminder');
+  reopened.advance(45000);
+  assert.equal(reopened.context.activeTimers[0].kind, 'alarm');
+  assert.equal(reopened.context.activeTimers[0].ringing, true);
+});
+
+test('a failed bulk timer save leaves both the display and ticking deadline intact', () => {
+  const app = harness(new Map(), sixAm);
+  app.context.createTimer(2, 'Tea');
+  app.context.createReminder(120, 'Stretch');
+  app.context.localStorage.setItem = () => { throw new Error('Disk full'); };
+  assert.equal(app.context.clearAllTimers().ok, false);
+  assert.equal(app.context.activeTimers.length, 2);
+  app.advance(2000);
+  assert.equal(app.context.activeTimers[0].ringing, true);
+  assert.equal(app.context.activeTimers[1].ringing, false);
+});
+
+test('clearing a timer does not silence a reminder that is already ringing', () => {
+  const app = harness(new Map(), sixAm);
+  app.context.createTimer(120, 'Work');
+  app.context.createReminder(1, 'Stretch');
+  app.advance(1000);
+  assert.equal(app.intervals.size, 1);
+  assert.equal(app.context.clearAllTimers().ok, true);
+  assert.equal(app.context.activeTimers[0].ringing, true);
+  assert.equal(app.intervals.size, 1);
+  assert.equal(app.context.stopTimers('alarm', true).ok, true);
+  assert.equal(app.intervals.size, 0);
 });
 
 test('stopping alarms dismisses only ringing records, cancels a single record, and asks when unclear', () => {

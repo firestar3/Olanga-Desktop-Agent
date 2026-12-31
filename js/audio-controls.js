@@ -88,6 +88,7 @@ function toggleMic() {
 
 function muteTts(persist = true) {
   isTtsMuted = true;
+  if (typeof window !== 'undefined') window.OlangaQuietReplies?.sync();
   window.OlangaLocalSpeech?.stop?.();
   if (typeof stopAssistantSpeech === 'function') stopAssistantSpeech();
   else {
@@ -109,6 +110,7 @@ function muteTts(persist = true) {
 
 function unmuteTts(persist = true) {
   isTtsMuted = false;
+  if (typeof window !== 'undefined') window.OlangaQuietReplies?.sync();
   if (ttsToggleBtn) {
     ttsToggleBtn.classList.remove('muted');
     ttsToggleBtn.title = "Silence Olanga (Disable TTS)";

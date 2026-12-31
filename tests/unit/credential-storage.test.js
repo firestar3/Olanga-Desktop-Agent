@@ -61,6 +61,25 @@ test('NVIDIA runtime key changes only after encrypted storage succeeds', async (
   assert.equal(context.nvidiaApiKey, 'nvapi-replacement');
 });
 
+test('only a changed, successfully saved voice key releases the old cache and cooldown', async () => {
+  const { context } = settingsHarness();
+  let invalidations = 0;
+  context.resetMagpieAudio = () => { invalidations++; };
+  assert.equal(await context.persistNvidiaKey(), true);
+  assert.equal(invalidations, 0);
+  assert.equal(await context.persistNvidiaKey('Bearer nvapi-replacement'), true);
+  assert.equal(invalidations, 1);
+  assert.equal(await context.persistNvidiaKey('nvapi-replacement'), true);
+  assert.equal(invalidations, 1);
+  const save = context.window.electronAPI.secureStoreSet;
+  context.window.electronAPI.secureStoreSet = async () => { throw new Error('Locked'); };
+  assert.equal(await context.persistNvidiaKey('nvapi-unsaved'), false);
+  assert.equal(invalidations, 1);
+  context.window.electronAPI.secureStoreSet = save;
+  assert.equal(await context.persistNvidiaKey(''), true);
+  assert.equal(invalidations, 2);
+});
+
 function magpieHarness() {
   const h = settingsHarness();
   const status = {textContent:'',dataset:{}};

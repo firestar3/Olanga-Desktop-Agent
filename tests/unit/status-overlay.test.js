@@ -11,7 +11,7 @@ function timerSnapshot(count = 5) {
   })) };
 }
 
-function fixture(t, callbacks = {}, display = {
+function fixture(t, { managed = false, beforeStart, ...callbacks } = {}, display = {
   bounds: { x: -1920, y: 0, width: 1920, height: 1080 },
   workArea: { x: -1920, y: 0, width: 1920, height: 1040 }
 }) {
@@ -63,12 +63,219 @@ function fixture(t, callbacks = {}, display = {
   const actions = [];
   let opens = 0;
   const overlay = createStatusOverlay({ BrowserWindow: FakeWindow, ipcMain, screen, platform: 'win32', basePath: path.join(__dirname, '../..'), onOpenApp: () => { opens++; }, onQuickAction: (action) => actions.push(action), ...callbacks });
-  const window = overlay.create();
-  const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
-  const send = (type, extra = {}, sender = event) => ipcMain.emit('status-overlay-action', sender, { type, ...extra });
+  beforeStart?.(overlay);
+  if (managed) overlay.start();
+  else overlay.create();
+  const window = overlay.getWindow();
+  const senderFor = win => ({ sender: win.webContents, senderFrame: win.webContents.mainFrame });
+  const event = window && senderFor(window);
+  const send = (type, extra = {}, sender = event || senderFor(overlay.getWindow())) => ipcMain.emit('status-overlay-action', sender, { type, ...extra });
   t.after(() => overlay.destroy());
-  return { overlay, window, screen, ipcMain, event, send, actions, opens: () => opens, pointerReads: () => pointerReads, cursor: (point) => { cursor = point; }, latest: () => window.snapshots.at(-1) };
+  return { overlay, window, screen, ipcMain, event, send, actions, opens: () => opens, pointerReads: () => pointerReads, cursor: (point) => { cursor = point; }, latest: () => (window || overlay.getWindow()).snapshots.at(-1) };
 }
+
+test('disabled corner features skip the renderer and turning on lights preloads it before use', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10000 });
+  const f = fixture(t, { managed: true });
+  const { overlay } = f;
+  assert.equal(overlay.getWindow(), null);
+  overlay.setMainWindowActive(true);
+  overlay.setMode('off');
+  overlay.setQuietReply({ enabled: false });
+  overlay.setSports({ enabled: false });
+  overlay.setTimers({ enabled: false });
+  overlay.setState('speaking');
+  overlay.setSize('large');
+  overlay.setMainWindowActive(false);
+  t.mock.timers.tick(30000);
+  assert.equal(overlay.getWindow(), null);
+  assert.equal(f.pointerReads(), 0);
+  overlay.setState('idle');
+  overlay.setMode('active');
+  const first = overlay.getWindow();
+  assert.ok(first);
+  f.send('ready');
+  assert.equal(first.visible, false);
+  overlay.setState('listening');
+  assert.equal(first.visible, true);
+  overlay.setMainWindowActive(true);
+  t.mock.timers.tick(30000);
+  assert.equal(first.visible, false);
+  assert.equal(overlay.getWindow(), first);
+  overlay.setMainWindowActive(false);
+  assert.equal(first.visible, true);
+  overlay.setMode('off');
+  assert.equal(first.visible, false);
+  t.mock.timers.tick(9000);
+  overlay.setMode('all');
+  t.mock.timers.tick(2000);
+  assert.equal(overlay.getWindow(), first, 'cycling through Off keeps the warm renderer');
+  overlay.setMode('off');
+  t.mock.timers.tick(10001);
+  assert.ok(first.destroyed);
+  assert.equal(overlay.getWindow(), null);
+  overlay.setMode('all');
+  const second = overlay.getWindow();
+  assert.notEqual(second, first);
+  f.send('ready');
+  assert.ok(second.visible);
+  assert.equal(f.screen.listenerCount('display-added'), 1);
+  first.webContents.emit('render-process-gone');
+  first.emit('closed');
+  assert.equal(overlay.getWindow(), second);
+  assert.equal(second.visible, true);
+  overlay.destroy();
+  overlay.setMode('active');
+  assert.equal(overlay.getWindow(), null);
+});
+
+test('sports, timers and quiet replies can each start and retain the corner with lights off', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10000 });
+  const activity = [];
+  const f = fixture(t, { managed: true, onSportsActive: active => activity.push(active) });
+  const { overlay } = f;
+  overlay.setMode('off');
+  overlay.setSports({ enabled: true, liveOnly: true, game: null });
+  f.send('ready');
+  t.mock.timers.tick(12000);
+  assert.deepEqual(activity, [true]);
+  assert.equal(overlay.getWindow().visible, false);
+  overlay.setSports({ enabled: true, liveOnly: true, game: { state: 'live' } });
+  assert.equal(overlay.getWindow().visible, true);
+  overlay.setSports({ enabled: false });
+  t.mock.timers.tick(12000);
+  assert.deepEqual(activity, [true, false]);
+  assert.equal(overlay.getWindow(), null);
+  overlay.setTimers({ enabled: true, timers: [] });
+  f.send('ready');
+  t.mock.timers.tick(12000);
+  const timers = overlay.getWindow();
+  assert.equal(timers.visible, false);
+  overlay.setTimers(timerSnapshot(1));
+  assert.equal(timers.visible, true);
+  overlay.setTimers({ enabled: false });
+  t.mock.timers.tick(12000);
+  assert.equal(overlay.getWindow(), null);
+  overlay.setQuietReply({ enabled: true });
+  f.send('ready');
+  t.mock.timers.tick(12000);
+  assert.equal(overlay.getWindow().visible, false);
+  overlay.setQuietReply({ enabled: true, text: 'Done.' });
+  assert.equal(overlay.getWindow().visible, true);
+  assert.equal(f.latest().reply.text, 'Done.');
+  overlay.setQuietReply({ enabled: false });
+  t.mock.timers.tick(12000);
+  assert.equal(overlay.getWindow(), null);
+});
+
+test('corner demand received before the light preference or before startup is retained', t => {
+  const f = fixture(t, { managed: true });
+  f.overlay.setState('listening');
+  f.send('ready');
+  assert.equal(f.overlay.getWindow().visible, true);
+  const waiting = fixture(t, { managed: true, beforeStart(overlay) {
+    overlay.setMode('off');
+    overlay.setTimers(timerSnapshot(1));
+    assert.equal(overlay.getWindow(), null);
+  } });
+  waiting.send('ready');
+  assert.equal(waiting.overlay.getWindow().visible, true);
+  assert.equal(waiting.latest().companion.selected, 'timers');
+});
+
+test('muted text replies stay above cards without activating windows and accept one focused response per reply', t => {
+  const messages = [];
+  const f = fixture(t, { onQuietCommand: text => messages.push(text) });
+  f.send('ready');
+  f.overlay.setQuietReply({ enabled: true, text: 'Lunch has 15 minutes left.' });
+  assert.equal(f.window.visible, true);
+  assert.equal(f.window.focused, false);
+  const id = f.latest().reply.id;
+  const geometry = f.latest().geometry;
+  assert.equal(pointerTarget({ x: geometry.reply.x + 50, y: geometry.reply.y + 30 }, geometry, false), 'reply');
+  f.send('reply-send', { id, text: 'unfocused' });
+  f.window.focus();
+  f.send('reply-send', { id, text: '  ' });
+  f.send('reply-send', { id, text: 'a'.repeat(1001) });
+  f.send('reply-send', { id, text: 'untrusted' }, { ...f.event, senderFrame: {} });
+  f.send('reply-send', { id: id + 1, text: 'stale' });
+  f.send('reply-send', { id, text: '  How much time is left?  ' });
+  assert.equal(f.latest().reply.pending, true);
+  f.send('reply-send', { id, text: 'replay' });
+  f.send('reply-send', { id: f.latest().reply.id, text: 'pending' });
+  assert.deepEqual(messages, ['How much time is left?']);
+  f.overlay.setQuietReply({ enabled: true, text: 'Confirm in Olanga.', review: true });
+  const confirm = f.latest().reply.id;
+  f.send('reply-send', { id: confirm, text: 'yes' });
+  assert.equal(messages.length, 1);
+  f.send('reply-open', { id: confirm });
+  assert.equal(f.opens(), 1);
+  assert.equal(f.window.visible, false);
+});
+
+test('only a focused pending reply can stop its own command and stale progress cannot resurrect it', t => {
+  const events = [];
+  const f = fixture(t, { onQuietCommand: (text, id) => events.push([text, id]), onQuietStop: id => events.push(['stop', id]) });
+  f.send('ready');
+  f.overlay.setQuietReply({ enabled: true, text: 'Ask a question.' });
+  f.window.focus();
+  const first = f.latest().reply.id;
+  f.send('reply-stop', { id: first });
+  f.send('reply-send', { id: first, text: 'Open Notepad.' });
+  const pending = f.latest().reply.id;
+  const progress = text => f.overlay.setQuietReply({ enabled: true, progressFor: pending, text });
+  progress('Opening the app…');
+  assert.equal(f.latest().reply.text, 'Opening the app…');
+  assert.equal(f.latest().reply.id, pending);
+  f.send('reply-stop', { id: first });
+  f.send('reply-stop', { id: pending }, { ...f.event, senderFrame: {} });
+  f.window.blur();
+  f.send('reply-stop', { id: pending });
+  assert.deepEqual(events, [['Open Notepad.', pending]]);
+  f.window.focus();
+  f.send('reply-stop', { id: pending });
+  f.send('reply-stop', { id: pending });
+  progress('Stale task status.');
+  assert.equal(f.latest().reply.stopping, true);
+  assert.deepEqual(events, [['Open Notepad.', pending], ['stop', pending]]);
+  f.overlay.setQuietReply({ enabled: true, text: 'Stopped.' });
+  progress('Late progress.');
+  assert.equal(f.latest().reply.text, 'Stopped.');
+  f.send('reply-dismiss', { id: f.latest().reply.id });
+  progress('Still late.');
+  assert.equal(f.latest().reply, null);
+});
+
+test('quiet replies expire and clear on unmute, focus, and dismissal', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 500 });
+  const f = fixture(t);
+  f.send('ready');
+  const answer = () => f.overlay.setQuietReply({ enabled: true, text: 'Answer' });
+  answer();
+  t.mock.timers.tick(20000);
+  assert.equal(f.window.visible, false);
+  answer();
+  f.window.focus();
+  t.mock.timers.tick(60000);
+  assert.equal(f.latest().reply.text, 'Answer');
+  f.send('reply-dismiss', { id: f.latest().reply.id });
+  assert.equal(f.window.visible, false);
+  answer();
+  f.overlay.setMainWindowActive(true);
+  answer();
+  f.overlay.setMainWindowActive(false);
+  assert.equal(f.latest().reply, null);
+  answer();
+  f.overlay.setQuietReply({ enabled: false, text: 'ignored' });
+  assert.equal(f.latest().reply, null);
+  f.overlay.setMode('all');
+  f.send('toggle');
+  f.send('compose');
+  assert.equal(f.latest().reply, null);
+  f.overlay.setQuietReply({ enabled: true });
+  f.send('compose');
+  assert.equal(f.latest().reply.compose, true);
+});
 
 test('only the orb and open rounded menu capture mouse input', () => {
   const geometry = overlayGeometry(292, 406, 'small');
@@ -353,6 +560,61 @@ test('reduced motion survives readiness and renderer replacement without alterin
   assert.equal(replacement.visible, true);
 });
 
+test('ordinary pointer movement skips native layout but the next orb or taskbar hit is immediate', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 10000 });
+  const f = fixture(t);
+  f.overlay.setMode('all');
+  f.send('ready');
+  const bounds = t.mock.method(f.window, 'getBounds');
+  const visible = t.mock.method(f.window, 'isVisible');
+  const before = f.pointerReads();
+  for (let i = 0; i < 1200; i++) {
+    f.cursor({ x: -1800 + i, y: 320 });
+    t.mock.timers.tick(50);
+  }
+  assert.equal(f.pointerReads() - before, 1200);
+  assert.equal(bounds.mock.callCount(), 0);
+  assert.equal(visible.mock.callCount(), 0);
+  const { orb, diameter } = f.latest().geometry;
+  const { x, y } = f.window.bounds;
+  f.cursor({ x: x + orb.x + diameter / 2, y: y + orb.y + diameter / 2 });
+  t.mock.timers.tick(50);
+  assert.equal(f.window.ignored, false);
+  assert.equal(f.latest().hovered, true);
+  f.cursor({ x: -1500, y: 350 });
+  t.mock.timers.tick(50);
+  assert.equal(f.window.ignored, true);
+  assert.equal(f.latest().hovered, false);
+  f.cursor({ x: -1500, y: 1050 });
+  t.mock.timers.tick(50);
+  assert.equal(f.window.visible, false);
+  f.cursor({ x: -1500, y: 350 });
+  t.mock.timers.tick(50);
+  assert.equal(f.window.visible, true);
+});
+
+test('native move and resize events invalidate cached pointer bounds even if the cursor stays still', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 10000 });
+  const f = fixture(t);
+  f.overlay.setMode('all');
+  f.send('ready');
+  const { orb, diameter } = f.latest().geometry;
+  const original = f.window.bounds;
+  f.cursor({ x: original.x - 960 + orb.x + diameter / 2, y: original.y + orb.y + diameter / 2 });
+  t.mock.timers.tick(50);
+  assert.equal(f.window.ignored, true);
+  for (const event of ['move', 'resize']) {
+    f.window.setBounds({ ...original, x: original.x - 960 });
+    f.window.emit(event);
+    t.mock.timers.tick(50);
+    assert.equal(f.window.ignored, false);
+    f.window.setBounds(original);
+    f.window.emit(event);
+    t.mock.timers.tick(50);
+    assert.equal(f.window.ignored, true);
+  }
+});
+
 test('restored overlay synchronizes native hit testing before the first polling tick', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 10000 });
   const f = fixture(t);
@@ -560,6 +822,8 @@ test('sports handle follows only the OS pointer and snaps down then up without s
   assert.equal(f.latest().sportsPresentation.offset, 45, 'fallback pointer polling animates the drag');
   f.overlay.setSports({ enabled: true, team: 'GSW', updatedAt: 1234 });
   assert.equal(f.latest().sportsPresentation.offset, 45, 'score refresh does not interrupt dragging');
+  f.overlay.setTimers({ enabled: true, timers: [] });
+  assert.equal(f.latest().sportsPresentation.offset, 45, 'an empty timer preference does not interrupt a score drag');
   f.cursor({ x: start.x - 1000, y: start.y + 70 }); f.send('sports-drag-move');
   assert.equal(f.window.ignored, false, 'pointer capture persists outside the visible handle while dragging');
   f.send('sports-drag-end');
