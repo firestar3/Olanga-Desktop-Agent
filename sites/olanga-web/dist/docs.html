@@ -31,6 +31,7 @@
         <nav aria-label="Documentation sections"><ul>
           <li><a href="#first-command">Try your first command</a></li>
           <li><a href="#try-by-voice">Try it by voice</a></li>
+          <li><a href="#dictation">Dictate and copy text</a></li>
           <li><a href="#everyday-requests">Everyday requests</a></li>
           <li><a href="#memory-that-follows-the-conversation">Conversational memory</a></li>
           <li><a href="#your-work-ready-to-resume">Workspace</a></li>
@@ -47,10 +48,10 @@
     </aside>
     <article class="docs-article">
       <header>
-        <p class="docs-version">Version 1.6.7 · Windows 10/11 x64</p>
+        <p class="docs-version">Version 1.7.1 · Windows 10/11 x64</p>
         <h1>Olanga Docs</h1>
         <p class="docs-intro">Set up the desktop assistant, try a voice command, or run Olanga from source.</p>
-        <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/README.md">Read the README on GitHub</a>
+        <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/README.md">Read the README on GitHub</a>
       </header>
     <section id="get-started" aria-labelledby="first-command">
       <h2 id="first-command">Try your first command</h2>
@@ -71,13 +72,24 @@
     <section aria-labelledby="try-by-voice">
       <h2 id="try-by-voice">Try it by voice</h2>
       <ol>
-        <li>In <strong>Settings → Core settings → Speech recognition</strong>, choose <strong>On-device commands (English, review first)</strong> to use your microphone without a key.</li>
-        <li>Return to Home and unmute the microphone if needed. Say <strong>“Hey Olanga”</strong>, wait for the listening orb, then say <strong>“Set a timer for twenty-five minutes.”</strong></li>
-        <li>In <strong>Review what Olanga heard</strong>, check the words. Add <strong>“called Focus”</strong> at the end to give it the same name as before, then select <strong>Send request</strong>. The countdown appears under Timers.</li>
+        <li>In <strong>Settings → Core settings → Speech recognition</strong>, choose <strong>On-device commands (English)</strong> to use your microphone without a key.</li>
+        <li>Return to Home and unmute the microphone if needed. Say <strong>“Hey Olanga”</strong> and wait for the listening orb. If you use push-to-talk, select <strong>Talk</strong> instead. Say <strong>“Set a timer for twenty-five minutes.”</strong></li>
+        <li>If you see <strong>Review what Olanga heard</strong>, check the words. Add <strong>“called Focus”</strong> at the end to give it the same name as before, then select <strong>Send request</strong>. The countdown appears under Timers.</li>
       </ol>
-      <p>If the orb doesn’t respond, <a href="#microphone-help">check your microphone</a>. For cloud transcription, conversation or screen assistance, add your <a href="https://aistudio.google.com/apikey">Gemini API key</a> in Core settings. Push-to-talk is available in User preferences.</p>
+      <p>To keep the microphone closed between requests, enable <strong>Push-to-talk only</strong> in <strong>User preferences → Shortcuts &amp; startup</strong>. Use Talk or your shortcut to speak. For help, <a href="#microphone-help">check your microphone</a>.</p>
+      <p>On-device commands open for review by default. In Core settings you can skip review for simple push-to-talk commands. Wake-word requests, volume changes and dictation still need review in on-device mode.</p>
+      <p>Add a <a href="https://aistudio.google.com/apikey">Gemini API key</a> in Core settings for cloud transcription, conversation or screen assistance.</p>
       <p>Windows speech is built in. Optional <strong>NVIDIA Magpie</strong> voices use a separate <a href="https://build.nvidia.com/settings/api-keys">NVIDIA API key</a>; choose the voice and use <strong>Save &amp; Test</strong> in Core settings.</p>
-      <p><strong>Requirements:</strong> Windows 10/11 x64; a microphone for voice input; internet and available provider quota for cloud features. Spotify controls require the Spotify desktop app, signed in. Library and playlist selection currently depend on English accessibility labels. The Windows installer is unsigned; release assets include its checksum and build metadata.</p>
+      <p>Olanga runs on Windows 10 and 11 (x64). Voice input requires a microphone. Cloud features require an internet connection and provider quota. For music controls, sign in to the Spotify desktop app. Library and playlist selection use English accessibility labels.</p>
+    </section>
+    <section aria-labelledby="dictation">
+      <h2 id="dictation">Dictate and copy text</h2>
+      <ol>
+        <li>In <strong>Settings → Core settings → Speech recognition</strong>, choose <strong>On-device dictation (English, experimental)</strong>. Try “Could we meet by the front gate?”</li>
+        <li>Pause or choose <strong>Review</strong>. Check names, numbers and any words that change the meaning. When available, <strong>Check</strong> selects a word Olanga was less sure about.</li>
+        <li>Try <strong>Format text</strong> or <strong>Preview commas</strong> if offered. <strong>Undo formatting</strong> restores the previous wording.</li>
+        <li>Choose <strong>Copy text</strong> to put the draft on the Windows clipboard. To ask Olanga to act on it, choose <strong>Send request</strong>.</li>
+      </ol>
     </section>
     <section aria-labelledby="everyday-requests">
       <h2 id="everyday-requests">Everyday requests</h2>
@@ -123,7 +135,7 @@
       </tr>
       <tr>
       <td>“Explain the error on my screen.”</td>
-      <td>Asks to capture your screen, then uses Gemini to help explain it.</td>
+      <td>Opens the Windows snipping tool. Gemini receives the area you select, and Windows copies that image to the clipboard.</td>
       </tr>
       </tbody>
       </table>
@@ -140,62 +152,68 @@
       <h2 id="your-work-ready-to-resume">Your work, ready to resume</h2>
       <p>Open <strong>Workspace</strong> from the top bar to find the tools you use throughout the day.</p>
       <ul>
-      <li><strong>Routines.</strong> Say “Create a routine called Focus” to open its editor, then save the exact commands you want. “Run routine Focus” opens a step-by-step review. Choose the steps and confirm before they run.</li>
+      <li><strong>Routines.</strong> Say “Create a routine called Focus” to open the editor. After you save your commands, say “Run routine Focus” to review the steps. For eligible routines, choose <strong>Run when I ask</strong> and approve the steps once. Editing or restoring the routine clears that permission.</li>
       <li><strong>Named workspaces.</strong> Combine a saved app layout, project, browser or editor session and optional routine. Preview a workspace before resuming it, with a result for each part.</li>
       <li><strong>Files and projects.</strong> Preview file renames and moves before applying them. Search a selected project locally, then review source excerpts before asking Gemini about them.</li>
       <li><strong>Notes, tasks and News.</strong> Keep notes with version history, manage your checklist and read a topic-based news digest with publishers, dates and source links. Headlines need no Gemini key; AI questions are optional. Enable Notepad and News in User preferences.</li>
       <li><strong>Schedules and backups.</strong> Set once, daily or weekly reminders. Export supported personal content and review what a restore will replace; imported timers stay paused and schedules disabled until you resume them.</li>
       </ul>
       <p>Pin a timer under <strong>Settings → User preferences → Timer card</strong>. See the next timer beside the corner orb, expand up to five timers, or tuck the card away with its handle. Timers and live scores share one card position with a switch between them. The orb's temporary hide controls apply to both, and the timer card disappears when the last timer is dismissed.</p>
-      <p>Optional <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/extensions/README.md">browser and editor companions</a> connect selected tabs, documents and text to these workflows. <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/PHONE_REMOTE.md">Phone remote</a>, local model connections and reviewed MCP calls are available in Work tools when you need them.</p>
+      <p>Optional <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/extensions/README.md">browser and editor companions</a> connect selected tabs, documents and text to these workflows. <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/PHONE_REMOTE.md">Phone remote</a>, local model connections and reviewed MCP calls are available in Work tools when you need them.</p>
     </section>
     <section aria-labelledby="help-with-whats-on-your-screen">
       <h2 id="help-with-whats-on-your-screen">Help with what’s on your screen</h2>
-      <p>Ask Olanga to explain a screen or prepare an edit in a supported app. <strong>Desktop task</strong>, below the command box, also opens this workflow directly.</p>
+      <p>Ask “Explain the error on my screen.” When Windows opens the snipping tool, select the area to send to Gemini. Windows also copies it to your clipboard.</p>
+      <p>For an edit in a supported app, choose <strong>Desktop task</strong> below the command box.</p>
       <ol>
       <li>Approve the screen capture and inspect the proposed target.</li>
       <li>Review the action plan and confirm the Windows input before it runs.</li>
       <li>See the result and what Olanga could verify from a fresh capture.</li>
       </ol>
-      <p>The capture includes your primary display. Selecting an edit region limits where Olanga can act; it does not crop the image shared with Gemini.</p>
+      <p>Gemini receives the full primary display for a desktop task. The selected area limits where Olanga can act. Hide any sensitive windows before approving capture.</p>
       <p>Supported input includes clicks, typing, scrolling and bounded keyboard shortcuts. Some full-field text replacements offer <strong>Before</strong>, <strong>After</strong> and a checked <strong>Undo text edit</strong>. Other edits may not have undo. Verification concerns the visible result; it does not establish that edited code compiles or passes tests.</p>
-      <p>Screen tasks are limited to supported, accessible controls on the primary display. Elevated windows and terminal automation are unsupported. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/ARCHITECTURE.md">architecture guide</a> explains the review, scope and cancellation rules.</p>
+      <p>Screen tasks are limited to supported, accessible controls on the primary display. Elevated windows and terminal automation are unsupported. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/ARCHITECTURE.md">architecture guide</a> explains the review, scope and cancellation rules.</p>
     </section>
     <section aria-labelledby="local-commands-fewer-waits">
       <h2 id="local-commands-fewer-waits">Local commands, fewer waits</h2>
       <p>Common app, music, volume, timer, memory and checklist requests use a local intent matcher. Supported typed commands need <strong>no model call</strong>. Reviewed on-device commands also avoid cloud transcription; questions outside the local command set can still use Gemini.</p>
       <p>Olanga acknowledges a request while work begins and displays completed action results without waiting for speech to finish. Conversational replies can stream sentence by sentence. Clear questions and known memory answers avoid unnecessary routing work, while hidden panels pause work they do not need.</p>
-      <p>Response time depends on your hardware, network, voice engine and the app being controlled. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/VALIDATION.md">validation report</a> records measured performance, test coverage and remaining device-dependent checks. <strong>Workspace → Diagnostics</strong> provides optional local timing and outcome measurements.</p>
+      <p>Response time depends on your hardware, network, voice engine and the app being controlled. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/VALIDATION.md">validation report</a> records measured performance, test coverage and remaining device-dependent checks. <strong>Workspace → Diagnostics</strong> provides optional local timing and outcome measurements.</p>
     </section>
     <section aria-labelledby="live-scores-and-spotify">
       <h2 id="live-scores-and-spotify">Live scores and Spotify</h2>
       <p>Choose from all 30 NBA teams, with Golden State selected initially. The floating score card appears during a live game, checks ESPN about every 15 seconds and shows when updates are delayed. Its grip tucks the card into a slim strip while scores keep updating. When you enter Olanga, the floating card and orb make way for Home’s score and Spotify cards.</p>
-      <p>Enable scores in <strong>Settings → User preferences → Live scores</strong>. They need no AI key; ESPN updates may lag the broadcast. Spotify’s Home card reads the real Windows media session and changes playback only when you use its controls.</p>
+      <p>Enable scores in <strong>Settings → User preferences → Live scores</strong>. ESPN updates may lag the broadcast. Asking for a score or box score can contact ESPN even when the card is off. Try “Open the Warriors box score on ESPN in Chrome.” Spotify controls use the Windows media session.</p>
     </section>
     <section aria-labelledby="make-olanga-yours">
       <h2 id="make-olanga-yours">Make Olanga yours</h2>
       <p><strong>User preferences</strong> contains conversation style, accents, contrast, orb glow, reduced motion, startup and shortcuts. <strong>Core settings</strong> keeps provider keys, speech recognition, microphone selection and guided audio checks together. <strong>Privacy</strong> links to memory, activity and diagnostic controls.</p>
       <p>The corner orb has five customizable shortcuts. Enable <strong>Corner status light → All Lights</strong> to keep it visible while idle. Its colors show the current state: purple for idle, green for listening, orange for working and blue for speaking.</p>
       <p>Moving the pointer onto the bottom Windows taskbar hides the corner orb and its timer or score card. Move the pointer off the taskbar and the controls return without taking focus from your app.</p>
+      <p>When you mute spoken replies, you can read a reply and type a follow-up beside the orb. Before screen sharing, turn off <strong>Show replies when speech is muted</strong> under <strong>User preferences → Corner status light</strong>.</p>
       <p>Closing the window keeps Olanga running in the tray. Choose <strong>Quit</strong> from its tray menu to exit. Timers and reminders cannot alert while the app is closed or Windows is asleep.</p>
     </section>
     <section aria-labelledby="updates-when-you-choose">
       <h2 id="updates-when-you-choose">Updates, when you choose</h2>
       <p>Go to <strong>Workspace → Apps &amp; updates</strong>, select <strong>Check for updates</strong>, then <strong>Download update</strong>. Once the installer is verified, choose <strong>Install &amp; restart</strong> to update the existing installation and retain your saved data.</p>
-      <p>Checks, downloads and installation are manual. The updater checks the installer against the release checksum and reports restart readiness separately from installation. There are no unattended updates or automatic rollback. Older versions with only a release-page link can use the <a href="index.html#download">Windows installer</a>.</p>
+      <p>You decide when to check, download and install. Olanga verifies the file against the published checksum, then checks that the app reopens. Updates started from 1.7.1 can retry a status write if another program briefly locks the file.</p>
+      <p>If an older copy closes without reopening, start Olanga from the Windows Start menu and check the installed version under <strong>Apps &amp; updates</strong>. If you still have the older version, use the <a href="index.html#download">Windows installer</a>. There is no automatic rollback.</p>
+      <p>To uninstall, quit Olanga from its tray menu. Search the Windows Start menu for <strong>Add or remove programs</strong>, find <strong>Olanga</strong> and choose <strong>Uninstall</strong>. To remove saved data separately, follow the <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/PRIVACY.md#your-controls">local profile instructions</a>.</p>
     </section>
     <section aria-labelledby="troubleshooting">
       <h2 id="troubleshooting">Troubleshooting &amp; bugs</h2>
       <h3 id="microphone-help">Olanga didn’t hear me</h3>
-      <p>If you chose local commands at setup, <a href="#try-by-voice">enable voice input</a> first. Unmute the microphone on Home. Open <strong>Settings → Core settings → Audio setup</strong>, select <strong>Refresh devices</strong>, and choose the microphone you’re speaking into. The <strong>Input level</strong> meter should move as you speak.</p>
-      <p>Select <strong>Check a spoken phrase</strong> and say <strong>“Olanga audio check.”</strong> Look for <strong>Local phrase recognized</strong>. If the meter stays still, check the microphone’s hardware mute and whether Windows allows desktop apps to use it.</p>
+      <p>If you chose local commands at setup, <a href="#try-by-voice">enable voice input</a> first. Unmute the microphone on Home. Open <strong>Settings → Core settings → Audio setup</strong>, select <strong>Refresh devices</strong>, and choose the microphone you’re speaking into. In push-to-talk only mode the input meter can stay still between requests. The spoken phrase check opens the microphone temporarily.</p>
+      <p>Select <strong>Check a spoken phrase</strong> and say <strong>“Olanga audio check.”</strong> Look for <strong>Local phrase recognized</strong>. If the phrase check fails, check the microphone’s hardware mute and whether Windows allows desktop apps to use it.</p>
+      <h3>Olanga heard the wrong words</h3>
+      <p>Choose <strong>On-device commands (English)</strong> for requests like “Play Spotify and set the volume to 75%.” Use <a href="#dictation">dictation</a> for a message or a note. If the first word gets cut off, pause briefly after “Hey Olanga” or use <strong>Talk</strong>. In the review window, correct the text or choose <strong>Cancel</strong>.</p>
       <h3>Spotify opened but didn’t play</h3>
       <p>Open the Spotify desktop app, sign in, and start a track on this PC. Return to Olanga Home and look for that track’s title on the Spotify card. Type <strong>“Pause Spotify”</strong>, then <strong>“Resume Spotify.”</strong> You should hear the same track stop and start again. If a combined request only changed the volume, include Olanga’s reply for each action when you report it.</p>
       <h3>I added my Gemini key, but requests fail</h3>
       <p>Open <strong>Settings → Core settings → Gemini connection</strong>. If your key isn’t listed, enter it and choose <strong>Add key</strong>. Select <strong>Test Gemini connection</strong>. A successful test says <strong>“Gemini connection is ready.”</strong></p>
       <p>If the test reports an invalid key, check that you copied the intended key from Google AI Studio. For a rate or quota limit, check the quota for that key’s project before retrying. For a connection error, check your internet connection. The <a href="#first-command">typed timer</a> works while you troubleshoot.</p>
       <h3>Report a bug</h3>
-      <p><a href="https://github.com/firestar3/Olanga-Desktop-Agent/issues/new">Open a GitHub issue</a> with your Olanga and Windows versions, the exact command you typed or spoke, what you expected, and what happened. Include Olanga’s reply or the error text. Issues are public, so remove API keys and personal details before posting.</p>
+      <p><a href="https://github.com/firestar3/Olanga-Desktop-Agent/issues/new">Open a GitHub issue</a> with your Olanga and Windows versions, the exact command you typed or spoke, what you expected, and what happened. For a voice issue, include the recognition mode and an example of what Olanga heard. Use sample text and omit private recordings. Issues are public, so remove API keys and personal details before posting.</p>
     </section>
     <section aria-labelledby="privacy">
       <h2 id="privacy">Privacy</h2>
@@ -215,7 +233,7 @@ npm start
       <pre><code class="language-powershell">npm run check
 npm test
 </code></pre>
-      <p>The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/VALIDATION.md">validation guide</a> explains the separate renderer, voice and native checks, including those that interact with real apps. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/ARCHITECTURE.md">architecture guide</a> covers the Electron app, local command path and integrations. Build instructions are in <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.6.7/docs/RELEASING.md">Releasing</a>.</p>
+      <p>The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/VALIDATION.md">validation guide</a> explains the separate renderer, voice and native checks, including those that interact with real apps. The <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/ARCHITECTURE.md">architecture guide</a> covers the Electron app, local command path and integrations. Build instructions are in <a href="https://github.com/firestar3/Olanga-Desktop-Agent/blob/v1.7.1/docs/RELEASING.md">Releasing</a>.</p>
     </section>
     </article>
   </div>
@@ -254,7 +272,7 @@ npm test
 <p><span class="transcript-time">1:39</span> Open a saved workspace. Ask about a project, and follow the answer back to the selected files it came from.</p>
 <p><span class="transcript-time">1:50</span> Make it feel like yours. Check for updates when you&#39;re ready.</p>
 <p><span class="transcript-time">1:56</span> Olanga. More done. Stay in your flow.</p></div></details>
-        <details class="film-reading"><summary>About this recording</summary><div><p><strong>On screen:</strong> The actual Olanga interface handles a typed Spotify and volume request with simulated playback results. The real corner orb and score card show sample states; the score updates, the card tucks away, and Home shows its score and music cards. Olanga learns, recalls and forgets a supported preference. A reviewed routine starts a real countdown and adds a checklist item. Desktop assistance shows a sample capture, the allowed edit area and proposed steps, stopping before execution approval. A disposable file is renamed and restored through the real preview, apply and checked-undo flow. Notepad, the Home checklist and News show their actual controls. A saved workspace selects a sample project; local search shows source excerpts before a simulated provider answer. The accent changes through Settings, followed by the start of a manual update check.</p><p><strong>About this recording:</strong> The app views come from Olanga’s production interface in a local 1.6.5 preview build. Sample Spotify, volume, app-launch, score-feed, News, AI and update responses stand in for external services. The microphone and text-to-speech were muted; commands were typed. Screen planning uses an authored document screenshot and simulated AI response. No native document edit, Google Docs integration or live service result is demonstrated. Timing is edited for the tour and does not measure response speed.</p><p>The film shows an earlier preview of the scores and Home cards included in the public 1.6.7 download. Memory, routines, timers, checklist, Notepad and appearance use the app’s local handlers. File rename and undo run on a disposable file, and project search runs on authored local files.</p></div></details>
+        <details class="film-reading"><summary>About this recording</summary><div><p><strong>On screen:</strong> The actual Olanga interface handles a typed Spotify and volume request with simulated playback results. The real corner orb and score card show sample states; the score updates, the card tucks away, and Home shows its score and music cards. Olanga learns, recalls and forgets a supported preference. A reviewed routine starts a real countdown and adds a checklist item. Desktop assistance shows a sample capture, the allowed edit area and proposed steps, stopping before execution approval. A disposable file is renamed and restored through the real preview, apply and checked-undo flow. Notepad, the Home checklist and News show their actual controls. A saved workspace selects a sample project; local search shows source excerpts before a simulated provider answer. The accent changes through Settings, followed by the start of a manual update check.</p><p><strong>About this recording:</strong> The app views come from Olanga’s production interface in a local 1.6.5 preview build. Sample Spotify, volume, app-launch, score-feed, News, AI and update responses stand in for external services. The microphone and text-to-speech were muted; commands were typed. Screen planning uses an authored document screenshot and simulated AI response. No native document edit, Google Docs integration or live service result is demonstrated. Timing is edited for the tour and does not measure response speed.</p><p>The film shows an earlier preview of the scores and Home cards available since Olanga 1.6.7. Memory, routines, timers, checklist, Notepad and appearance use the app’s local handlers. File rename and undo run on a disposable file, and project search runs on authored local files.</p></div></details>
       </div>
     </details>
   </div>
