@@ -2,7 +2,7 @@
 
 Last updated December 31, 2026
 
-This notice explains how the Windows desktop app in the [Olanga repository](https://github.com/firestar3/Olanga-Desktop-Agent) handles your information. It covers the app and its bundled companions. Services you connect, websites you open and your operating system have their own policies. This notice covers [Olanga 1.7.0](docs/releases/1.7.0.md). Older releases may handle some features differently.
+This notice explains how the Windows desktop app in the [Olanga repository](https://github.com/firestar3/Olanga-Desktop-Agent) handles your information. It covers the app and its bundled companions. Services you connect, websites you open and your operating system have their own policies. This notice covers [Olanga 1.7.1](docs/releases/1.7.1.md). Older releases may handle some features differently.
 
 ## At a glance
 

@@ -128,6 +128,14 @@ delegate bool WindowCallback(IntPtr window, IntPtr data);
 Add-Type -ReferencedAssemblies System.Web.Extensions -TypeDefinition @'
 using System; using System.IO; using System.Threading; using System.Web.Script.Serialization;
 public class ReceiptProbe {
+  // Create a known conflict before the rename, then let a native thread
+  // close the handle even while the PowerShell writer is waiting.
+  public static void HoldBriefly(string path) {
+    var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    var release = new Thread(() => { Thread.Sleep(900); reader.Dispose(); });
+    release.IsBackground = true;
+    release.Start();
+  }
   public volatile bool Running = true; public int Reads, Missing, Invalid; public string Failure;
   public Thread Start(string path) { var thread = new Thread(new ParameterizedThreadStart(Read)); thread.Start(path); return thread; }
   public void Read(object target) {
@@ -155,7 +163,30 @@ $thread = $probe.Start($file)
 try {
   for ($sequence = 1; $sequence -le 500; $sequence++) { Write-JsonFile $file @{ sequence = $sequence; stage = 'new'; padding = ('x' * 500) } }
 } finally { $probe.Running = $false; $thread.Join() }
-@{ reads = $probe.Reads; missing = $probe.Missing; invalid = $probe.Invalid; failure = $probe.Failure } | ConvertTo-Json -Compress
+# A short-lived reader without delete sharing used to exhaust the retry budget.
+[ReceiptProbe]::HoldBriefly($file)
+Write-JsonFile $file @{ sequence = 501; stage = 'recovered' }
+$recovered = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+
+# A persistent lock must report failure, preserving the last complete receipt.
+$blocked = $null
+$held = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+  Write-JsonFile $file @{ sequence = 502; stage = 'blocked' }
+} catch {
+  $cause = $_.Exception.GetBaseException()
+  if ($cause -isnot [System.ComponentModel.Win32Exception]) { throw }
+  $blocked = $cause.NativeErrorCode
+} finally { $held.Dispose() }
+$preserved = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+$leftover = [IO.File]::Exists($file + '.' + $PID + '.tmp')
+Write-JsonFile $file @{ sequence = 503; stage = 'retry' }
+$retried = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+@{
+  reads = $probe.Reads; missing = $probe.Missing; invalid = $probe.Invalid; failure = $probe.Failure
+  recovered = $recovered.sequence; blocked = $blocked; preserved = $preserved.sequence
+  leftover = $leftover; retried = $retried.sequence
+} | ConvertTo-Json -Compress
 `);
     const probe = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', probeScript], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
     assert.equal(probe.status, 0, probe.stderr || probe.stdout || probe.error?.message);
@@ -165,6 +196,11 @@ try {
     assert.ok(atomicReceipt.reads > 500, 'Concurrent native reader must overlap the replacements');
     assert.equal(atomicReceipt.missing, 0, 'Replacing an existing receipt must never remove it');
     assert.equal(atomicReceipt.invalid, 0, 'Replacing an existing receipt must never expose partial JSON');
+    assert.equal(atomicReceipt.recovered, 501, 'A brief sharing conflict must recover');
+    assert.ok([5, 32, 33].includes(atomicReceipt.blocked), 'A persistent lock must be reported');
+    assert.equal(atomicReceipt.preserved, 501, 'A failed rename must preserve the previous receipt');
+    assert.equal(atomicReceipt.leftover, false, 'An unsuccessful write must clean up its staging file');
+    assert.equal(atomicReceipt.retried, 503, 'A new write must work after the lock is released');
     report.atomicReceipt = { ...atomicReceipt, replacements: 500, passed: true };
     const before = compile('before', fixtureCode('1.5.1.0'));
     const after = compile('after', fixtureCode('1.5.2.0'));

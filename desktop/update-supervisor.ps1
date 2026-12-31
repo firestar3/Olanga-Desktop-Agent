@@ -69,19 +69,42 @@ function Refresh-Progress {
 
 function Write-JsonFile([string]$FilePath, $Value) {
     if (-not ('OlangaUpdateFile' -as [type])) {
-        Add-Type 'using System.Runtime.InteropServices; public static class OlangaUpdateFile { [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool MoveFileEx(string source, string destination, int flags); }'
+        Add-Type -TypeDefinition @'
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class OlangaUpdateFile {
+    private const int ReplaceExisting = 1;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool MoveFileEx(string source, string destination, int flags);
+
+    public static void Replace(string source, string destination) {
+        // Keep the old receipt readable until the same-volume rename succeeds.
+        if (MoveFileEx(source, destination, ReplaceExisting)) return;
+        int error = Marshal.GetLastWin32Error();
+        var timer = Stopwatch.StartNew();
+        int attempt = 0;
+        // A reader or scanner may briefly prevent replacement. Yield through
+        // short reads, then back off within the app's five-second startup check.
+        while ((error == 5 || error == 32 || error == 33) && timer.ElapsedMilliseconds < 2000) {
+            if (attempt < 3) Thread.Yield();
+            else Thread.Sleep(System.Math.Min(23, attempt - 2));
+            attempt++;
+            if (MoveFileEx(source, destination, ReplaceExisting)) return;
+            error = Marshal.GetLastWin32Error();
+        }
+        throw new Win32Exception(error);
+    }
+}
+'@
     }
     $temporaryPath = $FilePath + '.' + $PID + '.tmp'
     try {
         [System.IO.File]::WriteAllText($temporaryPath, ($Value | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
-        for ($attempt = 0; $attempt -lt 20; $attempt++) {
-            # Rename on the same volume with REPLACE_EXISTING. Move-Item -Force
-            # deletes the old receipt first; File.Replace also has a rename gap.
-            if ([OlangaUpdateFile]::MoveFileEx($temporaryPath, $FilePath, 1)) { return }
-            $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            if ($attempt -eq 19 -or $code -notin @(5, 32, 33)) { throw (New-Object System.ComponentModel.Win32Exception($code)) }
-            [System.Threading.Thread]::Sleep(20)
-        }
+        [OlangaUpdateFile]::Replace($temporaryPath, $FilePath)
     } finally {
         if ([System.IO.File]::Exists($temporaryPath)) { [System.IO.File]::Delete($temporaryPath) }
     }

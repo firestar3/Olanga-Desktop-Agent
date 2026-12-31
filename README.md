@@ -15,7 +15,7 @@
 
 Say **“Open Chrome, then move Chrome to the left.”** Olanga opens the browser, arranges its window and reports how each step went. You can also type commands on Home. Everyday app, volume, timer and checklist commands run locally. Add Gemini to ask about an error on your screen or review a proposed edit.
 
-**Olanga 1.7.0** lets you review English dictation on your PC, copy the text to your clipboard and choose when the microphone opens. When you mute spoken replies, you can read and answer Olanga beside the corner orb. [What’s new](https://firestar3.github.io/Olanga-Desktop-Agent/whats-new.html) · [Release notes](docs/releases/1.7.0.md)
+**Olanga 1.7.1** lets you review English dictation on your PC, copy the text to your clipboard and choose when the microphone opens. When you mute spoken replies, you can read and answer Olanga beside the corner orb. [What’s new](https://firestar3.github.io/Olanga-Desktop-Agent/whats-new.html) · [Release notes](docs/releases/1.7.1.md)
 
 ## See it in action
 
@@ -174,4 +174,4 @@ For Spotify or Gemini problems, the [troubleshooting guide](https://firestar3.gi
 
 ---
 
-[Release notes](docs/releases/1.7.0.md) · [Privacy](PRIVACY.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md) · [MIT license](LICENSE)
+[Release notes](docs/releases/1.7.1.md) · [Privacy](PRIVACY.md) · [Architecture](docs/ARCHITECTURE.md) · [Validation](docs/VALIDATION.md) · [MIT license](LICENSE)

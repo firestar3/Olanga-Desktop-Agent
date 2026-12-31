@@ -1,4 +1,4 @@
-# Olanga 1.7.0 speech checks, December 31, 2026
+# Olanga 1.7.1 speech checks, December 31, 2026
 
 These tests used generated English speech and local models on Windows. The comparison used the same app code with two versions of the speech worker. The baseline used the earlier decoder. The candidate used the new matrix and search routines. These numbers describe those tests only. They do not compare two published installers.
 
@@ -6,7 +6,7 @@ Separate checks compared 185,600 search cases and 1,815 matrix calculations agai
 
 ## Listening on a busy computer
 
-| Test | Earlier decoder | 1.7.0 decoder |
+| Test | Earlier decoder | 1.7.1 decoder |
 | --- | ---: | ---: |
 | Median time to first wake match, 16 paired worker replays | 2,643 ms | 980 ms |
 | 95th percentile time to first wake match | 4,106 ms | 1,960 ms |
@@ -28,6 +28,12 @@ General dictation is experimental. The earlier build matched 18 of the 32 transc
 In **On-device commands**, we replayed eight of those phrases at both noise levels. Olanga woke on all 16 clips. It identified the right actions for all eight requests. These covered playing Spotify and setting Windows volume to 75%, opening the Warriors box score in Chrome, checking a kitchen timer, and opening Calculator with a ten-minute timer. In the other eight clips, the speaker asked Olanga to avoid an action. All eight transcripts kept “not” or “never” and none produced an action, though two phrases had other wording errors at both noise levels. The test cancelled each review before any command could run on the desktop.
 
 Use **On-device commands** for app controls. Use **On-device dictation** to review or copy a draft. Check negations, names, times and amounts before sending a request.
+
+## Windows update checks
+
+The 1.7.0 release job stopped during the concurrent update status test. No installer was published for that tag. In a separate reproduction, a reader held the status file open for 890 ms. The previous writer gave up after 463 ms. The 1.7.1 writer retries a blocked rename for up to two seconds and keeps the previous file readable. The first two replays completed in 904 and 910 ms. A persistent lock preserved the previous status and left no temporary file.
+
+The speech worker and app logic in the listening tests above are identical in 1.7.0 and 1.7.1. The update helper changed. A version already installed on a PC uses its own helper to install the next release.
 
 ## Run the local checks
 
